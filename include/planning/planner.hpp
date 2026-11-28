@@ -17,6 +17,7 @@ class Planner {
     int num_poses;
     double path_step_size;
     double cruise_velocity;
+    double lookahead_distance{0.0};
 
     bool enable_stop_signs{false};
     double stop_sign_distance{2.0};
@@ -35,6 +36,9 @@ class Planner {
 
     StopSignState get_stop_sign_state() const { return stop_state_; }
     void reset_stop_sign_state() { stop_state_ = StopSignState::CRUISING; }
+
+    double get_lookahead_distance() const { return lookahead_distance; }
+    void set_lookahead_distance(double dist) { lookahead_distance = dist; }
 };
 
 }  // namespace adas::planning

@@ -48,6 +48,7 @@ struct PerceptionConfig {
   int num_poses{20};
   double path_step_size{0.5};
   double cruise_velocity{1.0};
+  double lookahead_distance{0.0};
 
   // Controller fields
   double stanley_k{1.0};
@@ -98,6 +99,7 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"num_poses", c.num_poses},
                      {"path_step_size", c.path_step_size},
                      {"cruise_velocity", c.cruise_velocity},
+                     {"lookahead_distance", c.lookahead_distance},
                      {"stanley_k", c.stanley_k},
                      {"stanley_constant", c.stanley_k},
                      {"max_steering_angle", c.max_steering_angle},
@@ -145,6 +147,9 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   c.num_poses = j.value("num_poses", c.num_poses);
   c.path_step_size = j.value("path_step_size", c.path_step_size);
   c.cruise_velocity = j.value("cruise_velocity", c.cruise_velocity);
+  if (j.contains("lookahead_distance") && j["lookahead_distance"].is_number()) {
+    c.lookahead_distance = j["lookahead_distance"].get<double>();
+  }
 
   c.stanley_k = j.value("max_steering_angle", c.stanley_k);
 

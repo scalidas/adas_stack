@@ -371,6 +371,84 @@ int main() {
         std::cout << "[Test] ransac_downscale config and reduced-resolution lane detection passed." << std::endl;
     }
 
+    // 10. Test lookahead_distance config serialization and Planner getter/setter
+    {
+        adas::config::PerceptionConfig default_cfg;
+        assert(std::abs(default_cfg.lookahead_distance - 0.0) < 1e-6);
+
+        nlohmann::json j = {{"lookahead_distance", 0.35}};
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.lookahead_distance - 0.35) < 1e-6);
+
+        nlohmann::json serialized = cfg;
+        assert(serialized.contains("lookahead_distance"));
+        assert(std::abs(serialized["lookahead_distance"].get<double>() - 0.35) < 1e-6);
+
+        adas::planning::Planner planner(cfg);
+        assert(std::abs(planner.get_lookahead_distance() - 0.35) < 1e-6);
+        planner.set_lookahead_distance(0.5);
+        assert(std::abs(planner.get_lookahead_distance() - 0.5) < 1e-6);
+        std::cout << "[Test] lookahead_distance config serialization and Planner getter/setter passed." << std::endl;
+    }
+
+    // 11. Test path planning with lookahead_distance extrapolation and pose yaw calculation
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.num_poses = 5;
+        cfg.path_step_size = 0.2;
+        cfg.cruise_velocity = 1.5;
+        cfg.lookahead_distance = 0.4;  // 40 cm blind spot ahead of front of car
+
+        adas::planning::Planner planner(cfg);
+
+        // A. Test yaw calculation on a straight metric path (c0=0.5, c1=0.0, c2=0.0)
+        adas::core::WorldModel wm_straight;
+        wm_straight.current_lane.centerline = {.c0 = 0.5, .c1 = 0.0, .c2 = 0.0};
+        auto traj_straight = planner.plan_trajectory(wm_straight);
+        assert(traj_straight.points.size() == 5);
+        for (size_t i = 0; i < traj_straight.points.size(); ++i) {
+            assert(std::abs(traj_straight.points[i].yaw) < 1e-6); // straight ahead -> yaw=0
+            assert(std::abs(traj_straight.points[i].y - 0.5) < 1e-6);
+        }
+
+        // B. Test yaw calculation on an angled path (turning right: c0=0.0, c1=0.2, c2=0.0)
+        // In metric mode: y(x) = c1 * (x - lookahead_distance)
+        adas::core::WorldModel wm_angled;
+        wm_angled.current_lane.centerline = {.c0 = 0.0, .c1 = 0.2, .c2 = 0.0};
+        auto traj_angled = planner.plan_trajectory(wm_angled);
+        assert(traj_angled.points.size() == 5);
+        // Expected slope dy/dx = 0.2 -> expected yaw = atan2(0.2 * dx, dx) = atan2(0.04, 0.2) = atan(0.2)
+        double expected_yaw = std::atan2(0.2 * 0.2, 0.2);
+        for (size_t i = 0; i < traj_angled.points.size(); ++i) {
+            assert(std::abs(traj_angled.points[i].yaw - expected_yaw) < 1e-4);
+            assert(traj_angled.points[i].yaw > 0.0); // pointing right in direction of travel
+        }
+
+        // C. Test BEV pixel model extrapolation with lookahead_distance
+        // Centerline in BEV pixels: c0 = 350.0 (shifted 30 pixels right of vehicle center 320.0),
+        // c1 = -0.05 (tilts to the right as forward distance increases / as y_bev decreases)
+        adas::core::WorldModel wm_bev;
+        wm_bev.current_lane.centerline = {.c0 = 350.0, .c1 = -0.05, .c2 = 0.0};
+        auto traj_bev = planner.plan_trajectory(wm_bev);
+        assert(traj_bev.points.size() == 5);
+
+        // At x = 0 (front of car), distance to bottom of camera frame is lookahead_distance (0.4m).
+        // METERS_PER_BEV_PIXEL = 0.00084.
+        // y_bev(0) = 480.0 - ((0.0 - 0.4) / 0.00084) = 480.0 + 476.19 = 956.19 (extrapolated behind camera frame).
+        // x_bev(956.19) = 350.0 - 0.05 * 956.19 = 302.19
+        // y(0) = (302.19 - 320.0) * 0.00084 = -0.01496m
+        double expected_y0 = ( (350.0 - 0.05 * (480.0 + 0.4 / 0.00084)) - 320.0 ) * 0.00084;
+        assert(std::abs(traj_bev.points[0].y - expected_y0) < 1e-4);
+
+        // All poses have yaw pointing in direction of travel
+        for (size_t i = 0; i < traj_bev.points.size(); ++i) {
+            assert(traj_bev.points[i].yaw > 0.0); // positive yaw pointing in direction of travel
+        }
+
+        std::cout << "[Test] lookahead_distance model extrapolation and pose yaw calculation passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

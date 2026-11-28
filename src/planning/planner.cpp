@@ -9,6 +9,7 @@ Planner::Planner(const adas::config::PerceptionConfig& config)
     : num_poses(config.num_poses),
       path_step_size(config.path_step_size),
       cruise_velocity(config.cruise_velocity),
+      lookahead_distance(config.lookahead_distance),
       enable_stop_signs(config.enable_stop_signs),
       stop_sign_distance(config.stop_sign_distance),
       stop_sign_buffer(config.stop_sign_buffer),
@@ -81,8 +82,8 @@ adas::core::Trajectory Planner::plan_trajectory(
 
     // Check if centerline is in BEV pixel coordinates (c0 > 10.0) or already in metric coordinates
     constexpr double METERS_PER_BEV_PIXEL = 0.00084;
-    constexpr double BEV_ORIGIN_Y = 400.0;  // Front of vehicle in BEV pixels
-    constexpr double BEV_CENTER_X = 320.0;  // Vehicle center in BEV pixels
+    constexpr double BEV_FRAME_BOTTOM_Y = 480.0;  // Very bottom of camera frame in BEV pixels
+    constexpr double BEV_CENTER_X = 320.0;        // Vehicle center in BEV pixels
 
     bool is_bev_pixels = (std::abs(center_line.c0) > 10.0);
 
@@ -92,11 +93,14 @@ adas::core::Trajectory Planner::plan_trajectory(
         double y = 0.0;
 
         if (is_bev_pixels) {
-            double y_bev = BEV_ORIGIN_Y - (x / METERS_PER_BEV_PIXEL);
+            // y_bev = 480.0 at the bottom of camera frame, where distance ahead is lookahead_distance.
+            // For x < lookahead_distance (the blind space), y_bev > 480.0, extrapolating the model back to the car.
+            double y_bev = BEV_FRAME_BOTTOM_Y -
+                           ((x - lookahead_distance) / METERS_PER_BEV_PIXEL);
             double x_bev = center_line.evaluate(y_bev);
             y = (x_bev - BEV_CENTER_X) * METERS_PER_BEV_PIXEL;
         } else {
-            y = center_line.evaluate(x);
+            y = center_line.evaluate(x - lookahead_distance);
         }
 
         // Velocity scaling at stop signs if needed
@@ -122,6 +126,20 @@ adas::core::Trajectory Planner::plan_trajectory(
 
         trajectory.points.push_back(
             adas::core::TrajectoryPoint(x, y, 0.0, target_velocity));
+    }
+
+    // Set yaw for each pose so that poses point in the direction of travel
+    const size_t n_pts = trajectory.points.size();
+    for (size_t i = 0; i < n_pts; ++i) {
+        if (i + 1 < n_pts) {
+            double dx = trajectory.points[i + 1].x - trajectory.points[i].x;
+            double dy = trajectory.points[i + 1].y - trajectory.points[i].y;
+            trajectory.points[i].yaw = std::atan2(dy, dx);
+        } else if (i > 0) {
+            trajectory.points[i].yaw = trajectory.points[i - 1].yaw;
+        } else {
+            trajectory.points[i].yaw = 0.0;
+        }
     }
 
     return trajectory;
