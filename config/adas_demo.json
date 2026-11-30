@@ -1,6 +1,6 @@
 {
     "intrinsics_path": "assets/calibration/intrinsic/emeet/emeet_intrinsics.xml",
-    "extrinsics_path": "assets/calibration/extrinsic/emeet/emeet_calibration_4.xml",
+    "extrinsics_path": "assets/calibration/extrinsic/emeet/emeet_calibration_5.xml",
     "min_inlier_count": 3000,
     "ransac_inlier_threshold": 50.0,
     "ransac_iterations": 50,
@@ -27,7 +27,7 @@
     "path_step_size": 0.1,
     "cruise_velocity": 20.0,
     "lookahead_distance": 0.3,
-    "mcu_link_enabled": false,
+    "mcu_link_enabled": true,
     "enable_stop_signs": false,
     "stop_sign_distance": 2.0,
     "stop_sign_buffer": 0.3,
