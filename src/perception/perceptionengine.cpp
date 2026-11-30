@@ -1,5 +1,6 @@
 #include <cstdio>
 #include <chrono>
+#include <limits>
 #include <opencv2/imgproc.hpp>
 #include <thread>
 
@@ -36,6 +37,20 @@ namespace adas::perception {
 
 PerceptionEngine::PerceptionEngine() {
     frame_counter = 0;
+    lost_lane_frame_count = 0;
+    constexpr double METERS_PER_BEV_PIXEL = 0.00084;
+    last_known_lane_width_px = config.default_lane_width_m > 0.0
+                                   ? (config.default_lane_width_m / METERS_PER_BEV_PIXEL)
+                                   : 200.0;
+    const std::vector<cv::Point2f> src_pts = {{223.0f, 240.0f},
+                                              {391.0f, 241.0f},
+                                              {170.0f, 393.0f},
+                                              {444.0f, 394.0f}};
+    const std::vector<cv::Point2f> dst_pts = {{220.0f, 143.0f},
+                                              {420.0f, 143.0f},
+                                              {220.0f, 400.0f},
+                                              {420.0f, 400.0f}};
+    ipm = cv::getPerspectiveTransform(src_pts, dst_pts);
 }
 
 PerceptionEngine::~PerceptionEngine() {
@@ -121,45 +136,131 @@ PerceptionEngine::PerceptionEngine(const adas::config::PerceptionConfig& cfg) {
     }
 
     frame_counter = 0;
+    lost_lane_frame_count = 0;
+    constexpr double METERS_PER_BEV_PIXEL = 0.00084;
+    last_known_lane_width_px = config.default_lane_width_m > 0.0
+                                   ? (config.default_lane_width_m / METERS_PER_BEV_PIXEL)
+                                   : 200.0;
+    last_valid_lane.reset();
 }
 
 std::optional<adas::core::Lane> PerceptionEngine::process_lanes(
     const cv::Mat& frame) {
-    //Project to BEV
+    // Project to BEV
     cv::Mat bev;
     cv::warpPerspective(frame, bev, ipm, cv::Size(640, 480));
 
-    //Get the polynomial lane boundaries
+    // Get the polynomial lane boundaries
     std::vector<adas::core::PolynomialLaneBoundary> lane_boundaries =
         detect_lanes(bev, config);
 
-    //Expect two lanes for now
-    if (lane_boundaries.size() != 2) {
+    constexpr double METERS_PER_BEV_PIXEL = 0.00084;
+
+    if (lane_boundaries.empty()) {
+        lost_lane_frame_count++;
+        if (lost_lane_frame_count <= config.max_lost_lane_frames &&
+            last_valid_lane.has_value()) {
+            return last_valid_lane;
+        }
+        last_valid_lane.reset();
         return std::nullopt;
     }
 
-    //Construct lane model in BEV pixel coordinates
+    adas::core::PolynomialLaneBoundary left;
+    adas::core::PolynomialLaneBoundary right;
+    adas::core::PolynomialLaneBoundary centerline;
+    double measured_width = 0.0;
+
+    if (lane_boundaries.size() >= 2) {
+        size_t best_i = 0, best_j = 1;
+        if (lane_boundaries.size() > 2) {
+            double min_diff = std::numeric_limits<double>::max();
+            for (size_t i = 0; i < lane_boundaries.size(); ++i) {
+                for (size_t j = i + 1; j < lane_boundaries.size(); ++j) {
+                    double sep = std::abs(lane_boundaries[j].evaluate(300.0) -
+                                          lane_boundaries[i].evaluate(300.0));
+                    double diff = std::abs(sep - last_known_lane_width_px);
+                    if (diff < min_diff) {
+                        min_diff = diff;
+                        best_i = i;
+                        best_j = j;
+                    }
+                }
+            }
+        }
+
+        left = is_left(lane_boundaries[best_i], lane_boundaries[best_j])
+                   ? lane_boundaries[best_i]
+                   : lane_boundaries[best_j];
+        right = is_left(lane_boundaries[best_i], lane_boundaries[best_j])
+                    ? lane_boundaries[best_j]
+                    : lane_boundaries[best_i];
+
+        measured_width = right.evaluate(300.0) - left.evaluate(300.0);
+        if (measured_width <= 0.0) {
+            measured_width = right.c0 - left.c0;
+        }
+        if (measured_width > 0.0) {
+            // Smoothly update running lane width (EMA)
+            last_known_lane_width_px =
+                0.9 * last_known_lane_width_px + 0.1 * measured_width;
+        }
+
+        centerline = computeCenterline(left, right);
+    } else {
+        // Exactly 1 lane boundary detected (common on curves when inner line exits FOV)
+        const auto& detected = lane_boundaries[0];
+        double eval_x = detected.evaluate(300.0);
+
+        bool is_left_line = false;
+        if (last_valid_lane.has_value()) {
+            double dist_to_prev_left = std::abs(
+                eval_x - last_valid_lane->left_boundary.evaluate(300.0));
+            double dist_to_prev_right = std::abs(
+                eval_x - last_valid_lane->right_boundary.evaluate(300.0));
+            is_left_line = (dist_to_prev_left < dist_to_prev_right);
+        } else {
+            // Vehicle center in BEV pixel coords is ~320.0
+            is_left_line = (eval_x < 320.0);
+        }
+
+        if (is_left_line) {
+            left = detected;
+            right = detected;
+            right.c0 += last_known_lane_width_px;
+            centerline = detected;
+            centerline.c0 += 0.5 * last_known_lane_width_px;
+        } else {
+            right = detected;
+            left = detected;
+            left.c0 -= last_known_lane_width_px;
+            centerline = detected;
+            centerline.c0 -= 0.5 * last_known_lane_width_px;
+        }
+        measured_width = last_known_lane_width_px;
+    }
+
+    // Temporal smoothing of the centerline coefficients across frames
+    if (last_valid_lane.has_value() && lost_lane_frame_count == 0) {
+        constexpr double ALPHA = 0.7;  // 70% current, 30% previous
+        centerline.c0 =
+            ALPHA * centerline.c0 + (1.0 - ALPHA) * last_valid_lane->centerline.c0;
+        centerline.c1 =
+            ALPHA * centerline.c1 + (1.0 - ALPHA) * last_valid_lane->centerline.c1;
+        centerline.c2 =
+            ALPHA * centerline.c2 + (1.0 - ALPHA) * last_valid_lane->centerline.c2;
+    }
+
     adas::core::Lane lane;
     lane.lane_id = 1;
+    lane.left_boundary = left;
+    lane.right_boundary = right;
+    lane.centerline = centerline;
+    lane.lane_width = (measured_width > 0.0 ? measured_width : last_known_lane_width_px) *
+                      METERS_PER_BEV_PIXEL;
 
-    //Left boundary is the one with smaller x in BEV
-    lane.left_boundary = is_left(lane_boundaries[0], lane_boundaries[1])
-                             ? lane_boundaries[0]
-                             : lane_boundaries[1];
-    lane.right_boundary = is_left(lane_boundaries[0], lane_boundaries[1])
-                              ? lane_boundaries[1]
-                              : lane_boundaries[0];
-
-    lane.centerline =
-        computeCenterline(lane.left_boundary, lane.right_boundary);
-
-    constexpr double METERS_PER_BEV_PIXEL = 0.00084;
-    double width_px =
-        lane.right_boundary.evaluate(300.0) - lane.left_boundary.evaluate(300.0);
-    if (width_px <= 0.0) {
-        width_px = lane.right_boundary.c0 - lane.left_boundary.c0;
-    }
-    lane.lane_width = std::abs(width_px) * METERS_PER_BEV_PIXEL;
+    last_valid_lane = lane;
+    lost_lane_frame_count = 0;
 
     return lane;
 }

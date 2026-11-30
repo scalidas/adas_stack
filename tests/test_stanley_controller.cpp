@@ -1,5 +1,6 @@
 #include "controller/stanley_controller.hpp"
 #include "perception/lane_detection.hpp"
+#include "perception/perceptionengine.hpp"
 #include "planning/planner.hpp"
 #include "streaming/websocket_streamer.hpp"
 #include <cassert>
@@ -447,6 +448,111 @@ int main() {
         }
 
         std::cout << "[Test] lookahead_distance model extrapolation and pose yaw calculation passed." << std::endl;
+    }
+
+    // 12. Test default_lane_width_m and max_lost_lane_frames config serialization
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.default_lane_width_m = 0.22;
+        cfg.max_lost_lane_frames = 7;
+
+        nlohmann::json j = cfg;
+        assert(j.contains("default_lane_width_m"));
+        assert(std::abs(j["default_lane_width_m"].get<double>() - 0.22) < 1e-6);
+        assert(j.contains("max_lost_lane_frames"));
+        assert(j["max_lost_lane_frames"].get<int>() == 7);
+
+        adas::config::PerceptionConfig cfg_loaded;
+        adas::config::from_json(j, cfg_loaded);
+        assert(std::abs(cfg_loaded.default_lane_width_m - 0.22) < 1e-6);
+        assert(cfg_loaded.max_lost_lane_frames == 7);
+
+        std::cout << "[Test] default_lane_width_m and max_lost_lane_frames config passed." << std::endl;
+    }
+
+    // 13. Test PerceptionEngine single-line synthesis and temporal persistence on curves
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.min_inlier_count = 50;
+        cfg.white_pixel_threshold = 200;
+        cfg.ransac_iterations = 50;
+        cfg.default_lane_width_m = 0.168; // 0.168m / 0.00084 = 200 px width
+        cfg.max_lost_lane_frames = 3;
+
+        adas::perception::PerceptionEngine engine(cfg);
+        // Use identity IPM so our drawn synthetic frame corresponds directly to BEV
+        engine.set_ipm(cv::Mat::eye(3, 3, CV_32F));
+
+        // A. Single RIGHT boundary detection (common on left curves when inner left line exits FOV)
+        cv::Mat frame_right = cv::Mat::zeros(480, 640, CV_8UC3);
+        // Draw vertical right lane at x = 420
+        for (int y = 50; y < 450; ++y) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                frame_right.at<cv::Vec3b>(y, 420 + dx) = cv::Vec3b(255, 255, 255);
+            }
+        }
+
+        auto lane_opt1 = engine.process_lanes(frame_right);
+        assert(lane_opt1.has_value());
+        assert(engine.get_lost_lane_frame_count() == 0);
+        // The detected line at 420 should be classified as right boundary
+        assert(std::abs(lane_opt1->right_boundary.evaluate(300.0) - 420.0) < 5.0);
+        // Left boundary synthesized at 420 - 200 = 220
+        assert(std::abs(lane_opt1->left_boundary.evaluate(300.0) - 220.0) < 10.0);
+        // Centerline synthesized at 420 - 100 = 320
+        assert(std::abs(lane_opt1->centerline.evaluate(300.0) - 320.0) < 10.0);
+        assert(std::abs(lane_opt1->lane_width - 0.168) < 0.02);
+
+        // B. Temporal persistence across dropouts (0 lines detected)
+        cv::Mat blank_frame = cv::Mat::zeros(480, 640, CV_8UC3);
+
+        // Frame drop 1
+        auto drop1 = engine.process_lanes(blank_frame);
+        assert(drop1.has_value()); // Persisted from previous frame!
+        assert(engine.get_lost_lane_frame_count() == 1);
+        assert(std::abs(drop1->centerline.evaluate(300.0) - 320.0) < 10.0);
+
+        // Frame drop 2
+        auto drop2 = engine.process_lanes(blank_frame);
+        assert(drop2.has_value());
+        assert(engine.get_lost_lane_frame_count() == 2);
+
+        // Frame drop 3 (up to max_lost_lane_frames=3)
+        auto drop3 = engine.process_lanes(blank_frame);
+        assert(drop3.has_value());
+        assert(engine.get_lost_lane_frame_count() == 3);
+
+        // Frame drop 4 (> max_lost_lane_frames -> should drop lane)
+        auto drop4 = engine.process_lanes(blank_frame);
+        assert(!drop4.has_value());
+        assert(engine.get_lost_lane_frame_count() == 4);
+
+        // C. Single LEFT boundary detection with curvature (common on right curves)
+        // Reset lane tracker for clean test
+        engine.reset_lane_tracker();
+        cv::Mat frame_left_curve = cv::Mat::zeros(480, 640, CV_8UC3);
+        // Draw curved line: x(y) = 220 + 0.05 * y
+        for (int y = 50; y < 450; ++y) {
+            int cx = static_cast<int>(std::round(220.0 + 0.05 * y));
+            for (int dx = -2; dx <= 2; ++dx) {
+                frame_left_curve.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+            }
+        }
+
+        auto lane_opt2 = engine.process_lanes(frame_left_curve);
+        assert(lane_opt2.has_value());
+        assert(engine.get_lost_lane_frame_count() == 0);
+        // Classified as left boundary (eval at 300 is 220 + 15 = 235 < 320)
+        assert(std::abs(lane_opt2->left_boundary.evaluate(300.0) - 235.0) < 5.0);
+        // Right boundary synthesized at 235 + 200 = 435
+        assert(std::abs(lane_opt2->right_boundary.evaluate(300.0) - 435.0) < 10.0);
+        // Centerline synthesized at 235 + 100 = 335
+        assert(std::abs(lane_opt2->centerline.evaluate(300.0) - 335.0) < 10.0);
+        // Slope c1 preserved on synthesized boundary and centerline
+        assert(std::abs(lane_opt2->centerline.c1 - lane_opt2->left_boundary.c1) < 1e-4);
+        assert(std::abs(lane_opt2->right_boundary.c1 - lane_opt2->left_boundary.c1) < 1e-4);
+
+        std::cout << "[Test] Single-line synthesis and temporal persistence passed." << std::endl;
     }
 
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;

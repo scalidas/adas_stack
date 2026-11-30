@@ -6,19 +6,19 @@
     "ransac_iterations": 50,
     "white_pixel_threshold": 205,
     "ransac_downscale": 4.0,
+    "default_lane_width_m": 0.1075,
     "model_path": "models/yolov8n.onnx",
     "engine_type": "tensorrt",
     "webcam_id": 0,
-    
     "target_class_ids": [
         39,
         11
     ],
     "class_real_heights": {
         "39": 0.2,
-        "11" : 0.07
+        "11": 0.07
     },
-
+    "stanley_k": 2.0,
     "enable_webserver": true,
     "webserver_port": 9002,
     "webserver_host": "0.0.0.0",
@@ -27,13 +27,10 @@
     "path_step_size": 0.1,
     "cruise_velocity": 20.0,
     "lookahead_distance": 0.3,
-
     "mcu_link_enabled": false,
-
     "enable_stop_signs": false,
     "stop_sign_distance": 2.0,
     "stop_sign_buffer": 0.3,
     "stop_sign_hold_time_s": 2.0,
-
     "enable_main_frequency_prints": true
 }

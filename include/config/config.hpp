@@ -17,6 +17,8 @@ struct PerceptionConfig {
   int min_inlier_count{2000};
   int white_pixel_threshold{180};
   double ransac_downscale{1.0};
+  double default_lane_width_m{0.20};
+  int max_lost_lane_frames{5};
   
   std::string object_label{"vehicle"};
   float object_bbox_x{750.0f};
@@ -80,6 +82,8 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"min_inlier_count", c.min_inlier_count},
                      {"white_pixel_threshold", c.white_pixel_threshold},
                      {"ransac_downscale", c.ransac_downscale},
+                     {"default_lane_width_m", c.default_lane_width_m},
+                     {"max_lost_lane_frames", c.max_lost_lane_frames},
                      {"object_label", c.object_label},
                      {"object_bbox_x", c.object_bbox_x},
                      {"object_bbox_y", c.object_bbox_y},
@@ -134,6 +138,14 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
       j.value("white_pixel_threshold", c.white_pixel_threshold);
   if (j.contains("ransac_downscale") && j["ransac_downscale"].is_number()) {
     c.ransac_downscale = j["ransac_downscale"].get<double>();
+  }
+  if (j.contains("default_lane_width_m") && j["default_lane_width_m"].is_number()) {
+    c.default_lane_width_m = j["default_lane_width_m"].get<double>();
+  } else if (j.contains("lane_width") && j["lane_width"].is_number()) {
+    c.default_lane_width_m = j["lane_width"].get<double>();
+  }
+  if (j.contains("max_lost_lane_frames") && j["max_lost_lane_frames"].is_number_integer()) {
+    c.max_lost_lane_frames = j["max_lost_lane_frames"].get<int>();
   }
   c.object_label = j.value("object_label", c.object_label);
   c.object_bbox_x = j.value("object_bbox_x", c.object_bbox_x);
