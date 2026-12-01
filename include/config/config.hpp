@@ -17,6 +17,7 @@ struct PerceptionConfig {
   int min_inlier_count{2000};
   int white_pixel_threshold{180};
   double ransac_downscale{1.0};
+  double ransac_max_curvature{0.0025};
   double default_lane_width_m{0.20};
   int max_lost_lane_frames{5};
   
@@ -82,6 +83,7 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"min_inlier_count", c.min_inlier_count},
                      {"white_pixel_threshold", c.white_pixel_threshold},
                      {"ransac_downscale", c.ransac_downscale},
+                     {"ransac_max_curvature", c.ransac_max_curvature},
                      {"default_lane_width_m", c.default_lane_width_m},
                      {"max_lost_lane_frames", c.max_lost_lane_frames},
                      {"object_label", c.object_label},
@@ -138,6 +140,9 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
       j.value("white_pixel_threshold", c.white_pixel_threshold);
   if (j.contains("ransac_downscale") && j["ransac_downscale"].is_number()) {
     c.ransac_downscale = j["ransac_downscale"].get<double>();
+  }
+  if (j.contains("ransac_max_curvature") && j["ransac_max_curvature"].is_number()) {
+    c.ransac_max_curvature = j["ransac_max_curvature"].get<double>();
   }
   if (j.contains("default_lane_width_m") && j["default_lane_width_m"].is_number()) {
     c.default_lane_width_m = j["default_lane_width_m"].get<double>();

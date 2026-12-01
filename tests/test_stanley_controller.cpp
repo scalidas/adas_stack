@@ -617,6 +617,56 @@ int main() {
         std::cout << "[Test] stanley_k JSON parsing and turn-approach steering direction passed." << std::endl;
     }
 
+    // 15. Test ransac_max_curvature config and bogus high-curvature U-loop rejection
+    {
+        adas::config::PerceptionConfig cfg;
+        assert(std::abs(cfg.ransac_max_curvature - 0.0025) < 1e-6);
+
+        nlohmann::json j = {{"ransac_max_curvature", 0.0025}};
+        adas::config::PerceptionConfig cfg_loaded;
+        adas::config::from_json(j, cfg_loaded);
+        assert(std::abs(cfg_loaded.ransac_max_curvature - 0.0025) < 1e-6);
+
+        nlohmann::json j_out = cfg_loaded;
+        assert(j_out.contains("ransac_max_curvature"));
+        assert(std::abs(j_out["ransac_max_curvature"].get<double>() - 0.0025) < 1e-6);
+
+        // Synthetic BEV image with 1 normal right lane line + 1 overly curved bogus U-shape (c2 = 0.004 > 0.0025)
+        cv::Mat bev = cv::Mat::zeros(480, 640, CV_8UC3);
+        // Valid right lane: gentle curve c2 = -0.001
+        for (int y = 20; y < 440; ++y) {
+            double dy = y - 240.0;
+            int cx = static_cast<int>(std::round(440.0 - 0.001 * dy * dy));
+            for (int dx = -4; dx <= 4; ++dx) {
+                if (cx + dx >= 0 && cx + dx < 640) {
+                    bev.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+                }
+            }
+        }
+        // Extreme U-loop on left: c2 = +0.005 (exceeds ransac_max_curvature = 0.0025)
+        for (int y = 40; y < 440; ++y) {
+            double dy = y - 240.0;
+            int cx = static_cast<int>(std::round(60.0 + 0.005 * dy * dy));
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (cx + dx >= 0 && cx + dx < 640) {
+                    bev.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+                }
+            }
+        }
+
+        cfg.white_pixel_threshold = 200;
+        cfg.ransac_iterations = 80;
+        cfg.ransac_inlier_threshold = 15.0f;
+        cfg.min_inlier_count = 300;
+        cfg.ransac_max_curvature = 0.0025;
+
+        auto lanes = adas::perception::detect_lanes(bev, cfg);
+        assert(lanes.size() == 1); // Only the valid lane accepted; extreme U-loop rejected
+        assert(std::abs(lanes[0].c2) <= cfg.ransac_max_curvature);
+
+        std::cout << "[Test] ransac_max_curvature config and U-loop rejection passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }
