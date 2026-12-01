@@ -339,10 +339,18 @@ int adas::core::Orchestrator::run() {
         int ch = (key >= 0) ? (key & 0xFF) : -1;
 
         if (ch == 'r' || ch == 'R') {
-            std::cout << "[Orchestrator] Stopping. Entering STOP state"
-                      << std::endl;
+            auto key_press_time = std::chrono::steady_clock::now();
             state = STOPPED;
             auto stop_cmd = stop_vehicle();
+            auto stop_cmd_time = std::chrono::steady_clock::now();
+            double stop_latency_ms =
+                std::chrono::duration<double, std::milli>(stop_cmd_time -
+                                                          key_press_time)
+                    .count();
+            std::cout
+                << "[Orchestrator] Stopping. Entering STOP state (MCU stop latency: "
+                << stop_latency_ms << " ms)" << std::endl;
+
             if (is_webserver_running()) {
                 world_model.control_command = stop_cmd;
                 broadcast_world_model(world_model);
@@ -360,9 +368,16 @@ int adas::core::Orchestrator::run() {
         }
 
         if (ch == 27 || ch == 'q' || ch == 'Q') {
+            auto key_press_time = std::chrono::steady_clock::now();
             stop_vehicle();
-            std::cout << "[adas::core::Orchestrator] Live demo stopped by user."
-                      << std::endl;
+            auto stop_cmd_time = std::chrono::steady_clock::now();
+            double stop_latency_ms =
+                std::chrono::duration<double, std::milli>(stop_cmd_time -
+                                                          key_press_time)
+                    .count();
+            std::cout
+                << "[adas::core::Orchestrator] Live demo stopped by user. (MCU stop latency: "
+                << stop_latency_ms << " ms)" << std::endl;
             break;
         }
     }
