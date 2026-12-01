@@ -80,12 +80,25 @@ adas::core::Trajectory Planner::plan_trajectory(
         }
     }
 
-    // Check if centerline is in BEV pixel coordinates (c0 > 10.0) or already in metric coordinates
+    // Check if centerline is in BEV pixel coordinates or already in metric coordinates
     constexpr double METERS_PER_BEV_PIXEL = 0.00084;
     constexpr double BEV_FRAME_BOTTOM_Y = 480.0;  // Very bottom of camera frame in BEV pixels
+    constexpr double BEV_ANCHOR_Y = 260.0;        // Mid-frame anchor inside calibrated BEV view
     constexpr double BEV_CENTER_X = 320.0;        // Vehicle center in BEV pixels
 
-    bool is_bev_pixels = (std::abs(center_line.c0) > 10.0);
+    bool is_bev_pixels =
+        (world_model.current_lane.lane_id > 0) ||
+        (std::abs(center_line.c0) > 10.0);
+
+    const double effective_lookahead = std::max(0.0, lookahead_distance);
+    const double x_anchor =
+        effective_lookahead +
+        (BEV_FRAME_BOTTOM_Y - BEV_ANCHOR_Y) * METERS_PER_BEV_PIXEL;
+    const double y_anchor =
+        is_bev_pixels
+            ? (center_line.evaluate(BEV_ANCHOR_Y) - BEV_CENTER_X) *
+                  METERS_PER_BEV_PIXEL
+            : 0.0;
 
     // Populate the poses in the trajectory
     for (int i = 0; i < num_poses; i++) {
@@ -93,12 +106,18 @@ adas::core::Trajectory Planner::plan_trajectory(
         double y = 0.0;
 
         if (is_bev_pixels) {
-            // y_bev = 480.0 at the bottom of camera frame, where distance ahead is lookahead_distance.
-            // For x < lookahead_distance (the blind space), y_bev > 480.0, extrapolating the model back to the car.
-            double y_bev = BEV_FRAME_BOTTOM_Y -
-                           ((x - lookahead_distance) / METERS_PER_BEV_PIXEL);
-            double x_bev = center_line.evaluate(y_bev);
-            y = (x_bev - BEV_CENTER_X) * METERS_PER_BEV_PIXEL;
+            if (x < x_anchor) {
+                // Connect smoothly from vehicle origin (0, 0) to the visible BEV anchor
+                // instead of extrapolating the quadratic backwards into the blind zone.
+                y = (x_anchor > 1e-6) ? ((x / x_anchor) * y_anchor) : y_anchor;
+            } else {
+                double y_bev = std::max(
+                    0.0,
+                    BEV_FRAME_BOTTOM_Y -
+                        ((x - effective_lookahead) / METERS_PER_BEV_PIXEL));
+                double x_bev = center_line.evaluate(y_bev);
+                y = (x_bev - BEV_CENTER_X) * METERS_PER_BEV_PIXEL;
+            }
         } else {
             y = center_line.evaluate(x - lookahead_distance);
         }

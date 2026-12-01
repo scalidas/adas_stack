@@ -426,7 +426,7 @@ int main() {
             assert(traj_angled.points[i].yaw > 0.0); // pointing right in direction of travel
         }
 
-        // C. Test BEV pixel model extrapolation with lookahead_distance
+        // C. Test BEV pixel model smooth blind-zone connection with lookahead_distance
         // Centerline in BEV pixels: c0 = 350.0 (shifted 30 pixels right of vehicle center 320.0),
         // c1 = -0.05 (tilts to the right as forward distance increases / as y_bev decreases)
         adas::core::WorldModel wm_bev;
@@ -434,20 +434,19 @@ int main() {
         auto traj_bev = planner.plan_trajectory(wm_bev);
         assert(traj_bev.points.size() == 5);
 
-        // At x = 0 (front of car), distance to bottom of camera frame is lookahead_distance (0.4m).
-        // METERS_PER_BEV_PIXEL = 0.00084.
-        // y_bev(0) = 480.0 - ((0.0 - 0.4) / 0.00084) = 480.0 + 476.19 = 956.19 (extrapolated behind camera frame).
-        // x_bev(956.19) = 350.0 - 0.05 * 956.19 = 302.19
-        // y(0) = (302.19 - 320.0) * 0.00084 = -0.01496m
-        double expected_y0 = ( (350.0 - 0.05 * (480.0 + 0.4 / 0.00084)) - 320.0 ) * 0.00084;
-        assert(std::abs(traj_bev.points[0].y - expected_y0) < 1e-4);
+        // Pose 0 connects smoothly from vehicle origin (0, 0) toward visible BEV anchor (y_bev = 260)
+        assert(std::abs(traj_bev.points[0].y) < 1e-6);
+        // Pose 3 (x = 0.6 >= x_anchor = 0.5848) evaluates directly on the BEV polynomial
+        double yb_3 = 480.0 - (0.6 - 0.4) / 0.00084;
+        double expected_y3 = ((350.0 - 0.05 * yb_3) - 320.0) * 0.00084;
+        assert(std::abs(traj_bev.points[3].y - expected_y3) < 1e-4);
 
         // All poses have yaw pointing in direction of travel
         for (size_t i = 0; i < traj_bev.points.size(); ++i) {
             assert(traj_bev.points[i].yaw > 0.0); // positive yaw pointing in direction of travel
         }
 
-        std::cout << "[Test] lookahead_distance model extrapolation and pose yaw calculation passed." << std::endl;
+        std::cout << "[Test] lookahead_distance smooth blind-zone connection and pose yaw calculation passed." << std::endl;
     }
 
     // 12. Test default_lane_width_m and max_lost_lane_frames config serialization
@@ -553,6 +552,69 @@ int main() {
         assert(std::abs(lane_opt2->right_boundary.c1 - lane_opt2->left_boundary.c1) < 1e-4);
 
         std::cout << "[Test] Single-line synthesis and temporal persistence passed." << std::endl;
+    }
+
+    // 14. Test stanley_k JSON parsing and turn-approach steering direction (adas_demo scenario)
+    {
+        nlohmann::json j = {
+            {"stanley_k", 2.0},
+            {"max_steering_angle", 0.52},
+            {"lookahead_distance", 0.3},
+            {"cruise_velocity", 20.0},
+            {"num_poses", 10},
+            {"path_step_size", 0.1}
+        };
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.stanley_k - 2.0) < 1e-6);
+        assert(std::abs(cfg.max_steering_angle - 0.52) < 1e-6);
+
+        adas::planning::Planner planner(cfg);
+        adas::controller::StanleyController controller(cfg);
+
+        // A. Approaching a RIGHT turn: straight near bottom (y_bev=340..420), curving right ahead (y_bev=140..260)
+        // Polynomial fit: x_bev(y_bev) = 598.125 - 1.61905 * y_bev + 0.00230655 * y_bev^2
+        // Previously, extrapolating backwards to y_bev=837 produced -62 deg LEFT steering!
+        adas::core::WorldModel wm_right_turn;
+        wm_right_turn.current_lane.lane_id = 1;
+        wm_right_turn.current_lane.centerline = {
+            .c0 = 598.125,
+            .c1 = -1.61904762,
+            .c2 = 0.00230654762
+        };
+        auto traj_right_turn = planner.plan_trajectory(wm_right_turn);
+        auto cmd_right_turn = controller.compute_control_command(traj_right_turn);
+        assert(traj_right_turn.points[0].yaw > 0.0);
+        assert(cmd_right_turn.target_steering_angle > 0.0); // MUST steer right (+)
+
+        // B. Approaching a LEFT turn (mirrored across x_bev = 320.0)
+        // x_bev_left(y) = 640.0 - x_bev_right(y)
+        adas::core::WorldModel wm_left_turn;
+        wm_left_turn.current_lane.lane_id = 1;
+        wm_left_turn.current_lane.centerline = {
+            .c0 = 640.0 - 598.125,
+            .c1 = 1.61904762,
+            .c2 = -0.00230654762
+        };
+        auto traj_left_turn = planner.plan_trajectory(wm_left_turn);
+        auto cmd_left_turn = controller.compute_control_command(traj_left_turn);
+        assert(traj_left_turn.points[0].yaw < 0.0);
+        assert(cmd_left_turn.target_steering_angle < 0.0); // MUST steer left (-)
+        assert(std::abs(cmd_right_turn.target_steering_angle + cmd_left_turn.target_steering_angle) < 1e-6);
+
+        // C. Left turn where top-edge intercept c0 happens to be near 0.0 (e.g. c0 = 5.0) with lane_id = 1
+        adas::core::WorldModel wm_left_zero_c0;
+        wm_left_zero_c0.current_lane.lane_id = 1;
+        wm_left_zero_c0.current_lane.centerline = {
+            .c0 = 5.0,
+            .c1 = 1.61904762,
+            .c2 = -0.00230654762
+        };
+        auto traj_zero_c0 = planner.plan_trajectory(wm_left_zero_c0);
+        auto cmd_zero_c0 = controller.compute_control_command(traj_zero_c0);
+        assert(cmd_zero_c0.target_steering_angle < 0.0); // Still detected as BEV pixels and steers left
+
+        std::cout << "[Test] stanley_k JSON parsing and turn-approach steering direction passed." << std::endl;
     }
 
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;

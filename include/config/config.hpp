@@ -163,7 +163,11 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
     c.lookahead_distance = j["lookahead_distance"].get<double>();
   }
 
-  c.stanley_k = j.value("max_steering_angle", c.stanley_k);
+  if (j.contains("stanley_k") && j["stanley_k"].is_number()) {
+    c.stanley_k = j["stanley_k"].get<double>();
+  } else if (j.contains("stanley_constant") && j["stanley_constant"].is_number()) {
+    c.stanley_k = j["stanley_constant"].get<double>();
+  }
 
   c.max_steering_angle = j.value("max_steering_angle", c.max_steering_angle);
   c.softening_constant = j.value("softening_constant", c.softening_constant);
