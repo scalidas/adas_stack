@@ -171,46 +171,105 @@ std::optional<adas::core::Lane> PerceptionEngine::process_lanes(
     adas::core::PolynomialLaneBoundary centerline;
     double measured_width = 0.0;
 
+    const double default_width_px =
+        config.default_lane_width_m > 0.0
+            ? (config.default_lane_width_m / METERS_PER_BEV_PIXEL)
+            : 200.0;
+
+    bool use_two_boundaries = false;
     if (lane_boundaries.size() >= 2) {
         size_t best_i = 0, best_j = 1;
-        if (lane_boundaries.size() > 2) {
-            double min_diff = std::numeric_limits<double>::max();
-            for (size_t i = 0; i < lane_boundaries.size(); ++i) {
-                for (size_t j = i + 1; j < lane_boundaries.size(); ++j) {
-                    double sep = std::abs(lane_boundaries[j].evaluate(300.0) -
-                                          lane_boundaries[i].evaluate(300.0));
-                    double diff = std::abs(sep - last_known_lane_width_px);
-                    if (diff < min_diff) {
-                        min_diff = diff;
-                        best_i = i;
-                        best_j = j;
-                    }
+        double min_diff = std::numeric_limits<double>::max();
+        for (size_t i = 0; i < lane_boundaries.size(); ++i) {
+            for (size_t j = i + 1; j < lane_boundaries.size(); ++j) {
+                const auto& l_cand =
+                    is_left(lane_boundaries[i], lane_boundaries[j])
+                        ? lane_boundaries[i]
+                        : lane_boundaries[j];
+                const auto& r_cand =
+                    is_left(lane_boundaries[i], lane_boundaries[j])
+                        ? lane_boundaries[j]
+                        : lane_boundaries[i];
+
+                double slope_l = l_cand.c1 + 2.0 * l_cand.c2 * 300.0;
+                double slope_r = r_cand.c1 + 2.0 * r_cand.c2 * 300.0;
+                double avg_slope = 0.5 * (slope_l + slope_r);
+                double nscale =
+                    std::min(2.5, std::sqrt(1.0 + avg_slope * avg_slope));
+                double horiz_sep =
+                    r_cand.evaluate(300.0) - l_cand.evaluate(300.0);
+                double perp_sep = (horiz_sep > 0.0) ? (horiz_sep / nscale) : 0.0;
+
+                double diff = std::abs(perp_sep - last_known_lane_width_px);
+                if (diff < min_diff) {
+                    min_diff = diff;
+                    best_i = i;
+                    best_j = j;
                 }
             }
         }
 
-        left = is_left(lane_boundaries[best_i], lane_boundaries[best_j])
-                   ? lane_boundaries[best_i]
-                   : lane_boundaries[best_j];
-        right = is_left(lane_boundaries[best_i], lane_boundaries[best_j])
-                    ? lane_boundaries[best_j]
-                    : lane_boundaries[best_i];
+        const auto& cand_left =
+            is_left(lane_boundaries[best_i], lane_boundaries[best_j])
+                ? lane_boundaries[best_i]
+                : lane_boundaries[best_j];
+        const auto& cand_right =
+            is_left(lane_boundaries[best_i], lane_boundaries[best_j])
+                ? lane_boundaries[best_j]
+                : lane_boundaries[best_i];
 
-        measured_width = right.evaluate(300.0) - left.evaluate(300.0);
-        if (measured_width <= 0.0) {
-            measured_width = right.c0 - left.c0;
+        double slope_l = cand_left.c1 + 2.0 * cand_left.c2 * 300.0;
+        double slope_r = cand_right.c1 + 2.0 * cand_right.c2 * 300.0;
+        double avg_slope = 0.5 * (slope_l + slope_r);
+        double normal_scale =
+            std::min(2.5, std::sqrt(1.0 + avg_slope * avg_slope));
+
+        double horiz_width =
+            cand_right.evaluate(300.0) - cand_left.evaluate(300.0);
+        if (horiz_width <= 0.0) {
+            horiz_width = cand_right.c0 - cand_left.c0;
         }
-        if (measured_width > 0.0) {
-            // Smoothly update running lane width (EMA)
+        double perp_width =
+            (horiz_width > 0.0) ? (horiz_width / normal_scale) : 0.0;
+
+        // Only accept 2-boundary pairing if perpendicular width is physically plausible
+        if (perp_width >= 0.55 * default_width_px &&
+            perp_width <= 1.65 * default_width_px) {
+            use_two_boundaries = true;
+            left = cand_left;
+            right = cand_right;
+            measured_width = perp_width;
             last_known_lane_width_px =
-                0.9 * last_known_lane_width_px + 0.1 * measured_width;
+                0.9 * last_known_lane_width_px + 0.1 * perp_width;
+            centerline = computeCenterline(left, right);
+        }
+    }
+
+    if (!use_two_boundaries) {
+        // Single boundary tracking (common on curves when inner line exits FOV,
+        // or when a second noisy/split detection fails the lane-width sanity check).
+        size_t best_idx = 0;
+        if (lane_boundaries.size() > 1 && last_valid_lane.has_value()) {
+            double best_dist = std::numeric_limits<double>::max();
+            for (size_t i = 0; i < lane_boundaries.size(); ++i) {
+                double ex = lane_boundaries[i].evaluate(300.0);
+                double dl = std::abs(
+                    ex - last_valid_lane->left_boundary.evaluate(300.0));
+                double dr = std::abs(
+                    ex - last_valid_lane->right_boundary.evaluate(300.0));
+                double d = std::min(dl, dr);
+                if (d < best_dist) {
+                    best_dist = d;
+                    best_idx = i;
+                }
+            }
         }
 
-        centerline = computeCenterline(left, right);
-    } else {
-        // Exactly 1 lane boundary detected (common on curves when inner line exits FOV)
-        const auto& detected = lane_boundaries[0];
+        const auto& detected = lane_boundaries[best_idx];
         double eval_x = detected.evaluate(300.0);
+        double slope = detected.c1 + 2.0 * detected.c2 * 300.0;
+        double normal_scale = std::min(2.5, std::sqrt(1.0 + slope * slope));
+        double horiz_shift = last_known_lane_width_px * normal_scale;
 
         bool is_left_line = false;
         if (last_valid_lane.has_value()) {
@@ -219,6 +278,11 @@ std::optional<adas::core::Lane> PerceptionEngine::process_lanes(
             double dist_to_prev_right = std::abs(
                 eval_x - last_valid_lane->right_boundary.evaluate(300.0));
             is_left_line = (dist_to_prev_left < dist_to_prev_right);
+        } else if (std::abs(slope) > 0.35) {
+            // On sharp turns after reset/startup, the inner line exits FOV first:
+            // - Left turn (slope > 0.35, top-left to bottom-right): surviving line is outer RIGHT
+            // - Right turn (slope < -0.35, top-right to bottom-left): surviving line is outer LEFT
+            is_left_line = (slope < 0.0);
         } else {
             // Vehicle center in BEV pixel coords is ~320.0
             is_left_line = (eval_x < 320.0);
@@ -227,15 +291,15 @@ std::optional<adas::core::Lane> PerceptionEngine::process_lanes(
         if (is_left_line) {
             left = detected;
             right = detected;
-            right.c0 += last_known_lane_width_px;
+            right.c0 += horiz_shift;
             centerline = detected;
-            centerline.c0 += 0.5 * last_known_lane_width_px;
+            centerline.c0 += 0.5 * horiz_shift;
         } else {
             right = detected;
             left = detected;
-            left.c0 -= last_known_lane_width_px;
+            left.c0 -= horiz_shift;
             centerline = detected;
-            centerline.c0 -= 0.5 * last_known_lane_width_px;
+            centerline.c0 -= 0.5 * horiz_shift;
         }
         measured_width = last_known_lane_width_px;
     }

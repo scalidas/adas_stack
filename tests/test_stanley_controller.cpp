@@ -667,6 +667,57 @@ int main() {
         std::cout << "[Test] ransac_max_curvature config and U-loop rejection passed." << std::endl;
     }
 
+    // 16. Test steep curve single-line side classification, perpendicular offset, and split-tape guard
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.min_inlier_count = 50;
+        cfg.white_pixel_threshold = 200;
+        cfg.ransac_iterations = 80;
+        cfg.ransac_inlier_threshold = 15.0f;
+        cfg.default_lane_width_m = 0.27; // 0.27 / 0.00084 = ~321.4 px
+
+        adas::perception::PerceptionEngine engine(cfg);
+        engine.set_ipm(cv::Mat::eye(3, 3, CV_32F));
+
+        // A. Steep left-turn outer right line that has swept left of BEV center (eval_x < 320 at y=300)
+        // Line: x(y) = -100 + 1.0 * y -> at y=300, eval_x = 200 (< 320), slope = +1.0 (> 0.35)
+        // Must be classified as RIGHT (outer) boundary and shifted left perpendicularly by 0.5 * W * sqrt(2)
+        cv::Mat bev_steep_left = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 120; y < 440; ++y) {
+            int cx = y - 100;
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (cx + dx >= 0 && cx + dx < 640) {
+                    bev_steep_left.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+                }
+            }
+        }
+
+        auto lane_steep = engine.process_lanes(bev_steep_left);
+        assert(lane_steep.has_value());
+        // Detected line at x(300) ~ 200 must be right_boundary, NOT left_boundary
+        assert(std::abs(lane_steep->right_boundary.evaluate(300.0) - 200.0) < 10.0);
+        // Expected perpendicular horizontal shift = 0.5 * (0.27/0.00084) * sqrt(1 + 1^2) ~ 227.3 px
+        double expected_center_x = 200.0 - 0.5 * (0.27 / 0.00084) * std::sqrt(2.0);
+        assert(std::abs(lane_steep->centerline.evaluate(300.0) - expected_center_x) < 15.0);
+        assert(std::abs(lane_steep->lane_width - 0.27) < 0.01);
+
+        // B. Two lines placed implausibly close (60 px apart < 0.55 * 321.4 px) should NOT corrupt lane width
+        engine.reset_lane_tracker();
+        cv::Mat bev_narrow = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 80; y < 440; ++y) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                bev_narrow.at<cv::Vec3b>(y, 400 + dx) = cv::Vec3b(255, 255, 255);
+                bev_narrow.at<cv::Vec3b>(y, 460 + dx) = cv::Vec3b(255, 255, 255);
+            }
+        }
+        auto lane_narrow = engine.process_lanes(bev_narrow);
+        assert(lane_narrow.has_value());
+        // Rejected bogus 60px width, fell back to default 0.27m width
+        assert(std::abs(lane_narrow->lane_width - 0.27) < 0.01);
+
+        std::cout << "[Test] Steep curve classification, perpendicular offset, and split-tape guard passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }
