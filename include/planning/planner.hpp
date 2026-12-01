@@ -23,6 +23,7 @@ class Planner {
     double stop_sign_distance{2.0};
     double stop_sign_buffer{0.3};
     double stop_sign_hold_time_s{1.0};
+    double stop_sign_min_velocity{15.0};
 
     StopSignState stop_state_{StopSignState::CRUISING};
     std::chrono::steady_clock::time_point stop_start_time_{};

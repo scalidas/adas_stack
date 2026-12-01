@@ -718,6 +718,51 @@ int main() {
         std::cout << "[Test] Steep curve classification, perpendicular offset, and split-tape guard passed." << std::endl;
     }
 
+    // 17. Test stop_sign_min_velocity ramp floor (ramping down to 15 before stopping)
+    {
+        adas::config::PerceptionConfig cfg;
+        assert(std::abs(cfg.stop_sign_min_velocity - 15.0) < 1e-6);
+
+        nlohmann::json j = {{"stop_sign_min_velocity", 15.0}};
+        adas::config::PerceptionConfig cfg_loaded;
+        adas::config::from_json(j, cfg_loaded);
+        assert(std::abs(cfg_loaded.stop_sign_min_velocity - 15.0) < 1e-6);
+
+        cfg.num_poses = 5;
+        cfg.path_step_size = 0.2;
+        cfg.cruise_velocity = 20.0;
+        cfg.enable_stop_signs = true;
+        cfg.stop_sign_distance = 2.0;
+        cfg.stop_sign_buffer = 0.4;
+        cfg.stop_sign_hold_time_s = 1.0;
+
+        adas::planning::Planner planner(cfg);
+        adas::core::WorldModel wm;
+        adas::core::TrackedObject sign;
+        sign.label = "stop sign";
+
+        // Midpoint of deceleration zone (1.2m -> d_rem=0.8m, ratio=0.5 -> 15 + 5*0.5 = 17.5)
+        sign.position.x = 1.2;
+        wm.obstacles.push_back(sign);
+        auto traj_mid = planner.plan_trajectory(wm);
+        assert(std::abs(traj_mid.points[0].target_velocity - 17.5) < 1e-4);
+
+        // Very close to stop buffer (0.5m -> d_rem=0.1m, ratio=0.0625 -> stays above 15.0)
+        wm.obstacles[0].position.x = 0.5;
+        auto traj_near = planner.plan_trajectory(wm);
+        assert(traj_near.points[0].target_velocity >= 15.0);
+        assert(std::abs(traj_near.points[0].target_velocity - 15.3125) < 1e-4);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+
+        // Reaches stopping threshold (0.42m -> STOPPED -> target_velocity = 0.0)
+        wm.obstacles[0].position.x = 0.42;
+        auto traj_stop = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(traj_stop.points[0].target_velocity == 0.0);
+
+        std::cout << "[Test] stop_sign_min_velocity ramp floor and stop passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

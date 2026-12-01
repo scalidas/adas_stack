@@ -13,7 +13,8 @@ Planner::Planner(const adas::config::PerceptionConfig& config)
       enable_stop_signs(config.enable_stop_signs),
       stop_sign_distance(config.stop_sign_distance),
       stop_sign_buffer(config.stop_sign_buffer),
-      stop_sign_hold_time_s(config.stop_sign_hold_time_s) {}
+      stop_sign_hold_time_s(config.stop_sign_hold_time_s),
+      stop_sign_min_velocity(config.stop_sign_min_velocity) {}
 
 adas::core::Trajectory Planner::plan_trajectory(
     const adas::core::WorldModel& world_model) {
@@ -138,7 +139,13 @@ adas::core::Trajectory Planner::plan_trajectory(
                     target_velocity = 0.0;
                 } else {
                     double ratio = std::clamp(d_rem / d_decel, 0.0, 1.0);
-                    target_velocity = cruise_velocity * ratio;
+                    double min_vel =
+                        (cruise_velocity >= stop_sign_min_velocity &&
+                         stop_sign_min_velocity > 0.0)
+                            ? stop_sign_min_velocity
+                            : 0.0;
+                    target_velocity =
+                        min_vel + (cruise_velocity - min_vel) * ratio;
                 }
             }
         }

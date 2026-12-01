@@ -68,6 +68,7 @@ struct PerceptionConfig {
   double stop_sign_distance{2.0};
   double stop_sign_buffer{0.3};
   double stop_sign_hold_time_s{1.0};
+  double stop_sign_min_velocity{15.0};
 
   //Debug Print flags
   bool enable_main_frequency_prints{false};
@@ -117,6 +118,7 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"stop_sign_distance", c.stop_sign_distance},
                      {"stop_sign_buffer", c.stop_sign_buffer},
                      {"stop_sign_hold_time_s", c.stop_sign_hold_time_s},
+                     {"stop_sign_min_velocity", c.stop_sign_min_velocity},
                      {"enable_main_frequency_prints", c.enable_main_frequency_prints}};
 
   if (!c.class_real_heights.empty()) {
@@ -250,6 +252,9 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   }
   if (j.contains("stop_sign_hold_time_s")) {
     c.stop_sign_hold_time_s = j["stop_sign_hold_time_s"].get<double>();
+  }
+  if (j.contains("stop_sign_min_velocity") && j["stop_sign_min_velocity"].is_number()) {
+    c.stop_sign_min_velocity = j["stop_sign_min_velocity"].get<double>();
   }
 
   c.enable_main_frequency_prints = j.value(
