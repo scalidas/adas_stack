@@ -31,6 +31,7 @@ struct PerceptionConfig {
   // Deep Learning / YOLO fields (optional unless running DL demo)
   std::string model_path{"models/yolov8n.onnx"};
   std::string engine_type{"opencv"};
+  float confidence_threshold{0.25f};
   int webcam_id{0};
   std::vector<int> target_class_ids{0, 2, 3, 5, 7};
   std::map<int, double> class_real_heights;
@@ -95,6 +96,7 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"object_real_height", c.object_real_height},
                      {"model_path", c.model_path},
                      {"engine_type", c.engine_type},
+                     {"confidence_threshold", c.confidence_threshold},
                      {"webcam_id", c.webcam_id},
                      {"target_class_ids", c.target_class_ids},
                      {"enable_webserver", c.enable_webserver},
@@ -162,6 +164,11 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   c.object_real_height = j.value("object_real_height", c.object_real_height);
   c.model_path = j.value("model_path", c.model_path);
   c.engine_type = j.value("engine_type", c.engine_type);
+  if (j.contains("confidence_threshold") && j["confidence_threshold"].is_number()) {
+    c.confidence_threshold = j["confidence_threshold"].get<float>();
+  } else if (j.contains("conf_threshold") && j["conf_threshold"].is_number()) {
+    c.confidence_threshold = j["conf_threshold"].get<float>();
+  }
   c.webcam_id = j.value("webcam_id", c.webcam_id);
   c.num_poses = j.value("num_poses", c.num_poses);
   c.path_step_size = j.value("path_step_size", c.path_step_size);

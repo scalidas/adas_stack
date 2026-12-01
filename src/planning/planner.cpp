@@ -49,14 +49,39 @@ adas::core::Trajectory Planner::plan_trajectory(
                 if (nearest_stop_sign_dist.has_value()) {
                     double sign_dist = nearest_stop_sign_dist.value();
                     double dist_to_stop = sign_dist - stop_sign_buffer;
+                    missed_stop_sign_frames_ = 0;
                     if (sign_dist <= stop_sign_distance) {
                         if (dist_to_stop <= 0.05) {
                             // Reached the stopping distance - stop the car
                             stop_state_ = StopSignState::STOPPED;
                             stop_start_time_ = now;
+                            approaching_stop_sign_ = false;
                         } else {
                             effective_sign_dist = sign_dist;
+                            approaching_stop_sign_ = true;
+                            last_stop_sign_dist_ = sign_dist;
                         }
+                    } else {
+                        approaching_stop_sign_ = false;
+                    }
+                } else if (approaching_stop_sign_) {
+                    // Sign disappeared while decelerating (e.g., exited top/side of FOV).
+                    // Hold deceleration across brief 1-2 frame flicker, then trigger stop
+                    // if we had already closed in near the stop zone.
+                    missed_stop_sign_frames_++;
+                    double exit_trigger_dist =
+                        std::min(stop_sign_distance, stop_sign_buffer + 0.8);
+                    if (missed_stop_sign_frames_ >= 3 &&
+                        last_stop_sign_dist_ <= exit_trigger_dist) {
+                        stop_state_ = StopSignState::STOPPED;
+                        stop_start_time_ = now;
+                        approaching_stop_sign_ = false;
+                        missed_stop_sign_frames_ = 0;
+                    } else if (missed_stop_sign_frames_ >= 5) {
+                        approaching_stop_sign_ = false;
+                        missed_stop_sign_frames_ = 0;
+                    } else {
+                        effective_sign_dist = last_stop_sign_dist_;
                     }
                 }
                 break;
@@ -69,6 +94,8 @@ adas::core::Trajectory Planner::plan_trajectory(
                     stop_state_ = nearest_stop_sign_dist.has_value()
                                       ? StopSignState::PROCEEDING
                                       : StopSignState::CRUISING;
+                    approaching_stop_sign_ = false;
+                    missed_stop_sign_frames_ = 0;
                 }
                 break;
             }
@@ -76,6 +103,8 @@ adas::core::Trajectory Planner::plan_trajectory(
             case StopSignState::PROCEEDING:
                 if (!nearest_stop_sign_dist.has_value()) {
                     stop_state_ = StopSignState::CRUISING;
+                    approaching_stop_sign_ = false;
+                    missed_stop_sign_frames_ = 0;
                 }
                 break;
         }
