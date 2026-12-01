@@ -41,6 +41,21 @@ void adas::core::Orchestrator::broadcast_world_model(
     }
 }
 
+adas::core::VehicleControlCommand adas::core::Orchestrator::stop_vehicle() {
+    adas::core::VehicleControlCommand stop_cmd;
+    stop_cmd.timestamp_us = adas::core::get_current_timestamp_us();
+    stop_cmd.target_steering_angle = 0.0;
+    stop_cmd.target_velocity = 0.0;
+    stop_cmd.target_acceleration = 0.0;
+    stop_cmd.emergency_brake = true;
+
+#ifdef ADAS_ENABLE_MCU_LINK
+    bool result = mcu_link.send(stop_cmd);
+    (void)result;
+#endif
+    return stop_cmd;
+}
+
 int adas::core::Orchestrator::run() {
     //Spin up webserver
     if (enable_webserver && !is_webserver_running()) {
@@ -60,9 +75,10 @@ int adas::core::Orchestrator::run() {
     cv::namedWindow(window_name, cv::WINDOW_AUTOSIZE);
 
     cv::Mat raw_frame;
+    cv::Mat paused_frame;
     cv::Mat inv_ipm = perception_engine.get_ipm().inv();
 
-    std::cout << "[Orchestrator] Live demo running. Press 'r' to pause, or 'q' or 'ESC' to exit."
+    std::cout << "[Orchestrator] Live demo running. Press 'r' to pause/resume, or 'q' or 'ESC' to exit."
               << std::endl;
 
     //Keep track of the effective rate/frequency.
@@ -71,13 +87,29 @@ int adas::core::Orchestrator::run() {
     
     while (true) {
         if (state == STOPPED) {
-            //Wait for user to restart
-            int key = cv::waitKey(0);
-            if (key == 'r') {
-                std::cout << "[Orchestrator] Entering CRUISE state";
-                state = CRUISE;
-                continue;
+            stop_vehicle();
+            if (cap.isOpened()) {
+                cap.grab();
             }
+            if (!paused_frame.empty()) {
+                cv::imshow(window_name, paused_frame);
+            }
+
+            // Wait briefly for user to resume or exit without stalling stale frames
+            int key = cv::waitKey(30);
+            int ch = (key >= 0) ? (key & 0xFF) : -1;
+            if (ch == 'r' || ch == 'R') {
+                std::cout << "[Orchestrator] Entering CRUISE state" << std::endl;
+                state = CRUISE;
+                last_time = std::chrono::steady_clock::now();
+                num_iterations = 0;
+            } else if (ch == 27 || ch == 'q' || ch == 'Q') {
+                stop_vehicle();
+                std::cout << "[adas::core::Orchestrator] Live demo stopped by user."
+                          << std::endl;
+                break;
+            }
+            continue;
         }
 
         cap >> raw_frame;
@@ -304,13 +336,31 @@ int adas::core::Orchestrator::run() {
         cv::imshow(window_name, display_frame);
 
         int key = cv::waitKey(1);
+        int ch = (key >= 0) ? (key & 0xFF) : -1;
 
-        if (key == 'r') {
-            std::cout << "[Orchestrator] Stopping. Entering STOP state";
+        if (ch == 'r' || ch == 'R') {
+            std::cout << "[Orchestrator] Stopping. Entering STOP state"
+                      << std::endl;
+            state = STOPPED;
+            auto stop_cmd = stop_vehicle();
+            if (is_webserver_running()) {
+                world_model.control_command = stop_cmd;
+                broadcast_world_model(world_model);
+            }
+            paused_frame = display_frame.clone();
+            cv::rectangle(paused_frame, cv::Point(0, 28),
+                          cv::Point(paused_frame.cols, 58),
+                          cv::Scalar(0, 0, 180), cv::FILLED);
+            cv::putText(paused_frame,
+                        "PAUSED (STOPPED) - Press 'r' to resume, 'q'/ESC to exit",
+                        cv::Point(10, 48), cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                        cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            cv::imshow(window_name, paused_frame);
             continue;
         }
 
-        if (key == 27 || key == 'q' || key == 'Q') {
+        if (ch == 27 || ch == 'q' || ch == 'Q') {
+            stop_vehicle();
             std::cout << "[adas::core::Orchestrator] Live demo stopped by user."
                       << std::endl;
             break;

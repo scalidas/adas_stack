@@ -1,4 +1,5 @@
 #include "controller/stanley_controller.hpp"
+#include "core/orchestrator.hpp"
 #include "perception/lane_detection.hpp"
 #include "perception/perceptionengine.hpp"
 #include "planning/planner.hpp"
@@ -761,6 +762,31 @@ int main() {
         assert(traj_stop.points[0].target_velocity == 0.0);
 
         std::cout << "[Test] stop_sign_min_velocity ramp floor and stop passed." << std::endl;
+    }
+
+    // 18. Test Orchestrator STOP state and stop_vehicle command generation
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.enable_webserver = false;
+        cfg.mcu_link_enabled = false;
+
+        adas::core::Orchestrator orch(cfg);
+        assert(!orch.is_stopped());
+        assert(orch.get_state() == adas::core::Orchestrator::CRUISE);
+
+        orch.set_state(adas::core::Orchestrator::STOPPED);
+        assert(orch.is_stopped());
+        assert(orch.get_state() == adas::core::Orchestrator::STOPPED);
+
+        auto stop_cmd = orch.stop_vehicle();
+        assert(stop_cmd.target_velocity == 0.0);
+        assert(stop_cmd.target_steering_angle == 0.0);
+        assert(stop_cmd.emergency_brake == true);
+
+        orch.set_state(adas::core::Orchestrator::CRUISE);
+        assert(!orch.is_stopped());
+
+        std::cout << "[Test] Orchestrator STOP state and stop_vehicle command passed." << std::endl;
     }
 
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
