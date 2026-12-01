@@ -2,6 +2,7 @@
 #include "core/orchestrator.hpp"
 #include "perception/lane_detection.hpp"
 #include "perception/perceptionengine.hpp"
+#include "perception/road_object.hpp"
 #include "planning/planner.hpp"
 #include "streaming/websocket_streamer.hpp"
 #include <cassert>
@@ -787,6 +788,80 @@ int main() {
         assert(!orch.is_stopped());
 
         std::cout << "[Test] Orchestrator STOP state and stop_vehicle command passed." << std::endl;
+    }
+
+    // 19. Test confidence_threshold config, RoadObject stop-sign edge cropping, and Planner exit trigger
+    {
+        // A. confidence_threshold JSON serialization and OpenCVDNNEngine propagation
+        adas::config::PerceptionConfig cfg_default;
+        assert(std::abs(cfg_default.confidence_threshold - 0.25f) < 1e-6f);
+
+        nlohmann::json j = {{"confidence_threshold", 0.42f}};
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.confidence_threshold - 0.42f) < 1e-5f);
+
+        nlohmann::json j_out = cfg;
+        assert(j_out.contains("confidence_threshold"));
+        assert(std::abs(j_out["confidence_threshold"].get<float>() - 0.42f) < 1e-5f);
+
+        adas::yolo::OpenCVDNNEngine engine_test("models/yolov8n.onnx", cfg.confidence_threshold, 0.45f);
+        assert(std::abs(engine_test.getConfidenceThreshold() - 0.42f) < 1e-5f);
+
+        // B. RoadObject stop sign with top-edge cropping (h_pixels clipped to 40, w_pixels intact at 80)
+        adas::core::DetectedObject cropped_sign;
+        cropped_sign.label = "stop sign";
+        cropped_sign.bounding_box = cv::Rect2f(280.0f, 0.0f, 80.0f, 40.0f);
+        cropped_sign.confidence = 0.85f;
+        // With fx=400, fy=400, real_height=0.07:
+        // From clipped height alone: 400*0.07/40 = 0.70m; from unclipped width: 400*0.07/80 = 0.35m.
+        adas::perception::RoadObject ro(cropped_sign, 0.07, 400.0, 400.0, 320.0, 240.0);
+        auto tracked = ro.process();
+        assert(std::abs(tracked.position.x - 0.35) < 1e-4);
+
+        // C. Planner stop sign exits frame while approaching (< stop_sign_buffer + 0.8) -> triggers STOPPED
+        adas::config::PerceptionConfig stop_cfg;
+        stop_cfg.num_poses = 5;
+        stop_cfg.path_step_size = 0.1;
+        stop_cfg.cruise_velocity = 20.0;
+        stop_cfg.enable_stop_signs = true;
+        stop_cfg.stop_sign_distance = 2.0;
+        stop_cfg.stop_sign_buffer = 0.3;
+        stop_cfg.stop_sign_hold_time_s = 0.2;
+        stop_cfg.stop_sign_min_velocity = 15.0;
+
+        adas::planning::Planner planner(stop_cfg);
+        adas::core::WorldModel wm;
+        adas::core::TrackedObject sign;
+        sign.label = "stop sign";
+        sign.position.x = 0.65; // Approaching, not yet <= 0.35m
+        wm.obstacles.push_back(sign);
+
+        auto t_approach = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_approach.points[0].target_velocity >= 15.0);
+        assert(t_approach.points[0].target_velocity < 20.0);
+
+        // Sign leaves top/side edge of frame before position.x reached 0.35m
+        wm.obstacles.clear();
+        // Frames 1-2: holds deceleration instead of spiking back to 20.0
+        auto t_miss1 = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_miss1.points[0].target_velocity < 20.0);
+        auto t_miss2 = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        // Frame 3: confirms sign exited FOV -> transitions to STOPPED (0.0 velocity)
+        auto t_miss3 = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(t_miss3.points[0].target_velocity == 0.0);
+
+        // Hold time elapses -> returns to CRUISING (since sign is already out of frame)
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        auto t_resume = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_resume.points[0].target_velocity == 20.0);
+
+        std::cout << "[Test] confidence_threshold, stop-sign edge cropping, and exit trigger passed." << std::endl;
     }
 
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;

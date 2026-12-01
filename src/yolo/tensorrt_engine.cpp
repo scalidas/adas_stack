@@ -524,6 +524,7 @@ bool TensorRTEngine::runLiveDemo(
         return false;
     }
 
+    setConfidenceThreshold(config.confidence_threshold);
     default_real_height_ = config.object_real_height;
     class_real_heights_  = config.class_real_heights;
     if (!config.target_class_ids.empty()) {

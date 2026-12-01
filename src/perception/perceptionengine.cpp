@@ -64,8 +64,8 @@ PerceptionEngine::PerceptionEngine(const adas::config::PerceptionConfig& cfg) {
     // the ADAS_WITH_TENSORRT build flag).
 #ifdef ADAS_WITH_TENSORRT
     if (config.engine_type == "tensorrt") {
-        auto* trt_engine = new adas::yolo::TensorRTEngine(config.model_path,
-                                                          0.25f, 0.45f);
+        auto* trt_engine = new adas::yolo::TensorRTEngine(
+            config.model_path, config.confidence_threshold, 0.45f);
         inference_engine.reset(trt_engine);
 
         if (!config.intrinsics_path.empty()) {
@@ -87,8 +87,8 @@ PerceptionEngine::PerceptionEngine(const adas::config::PerceptionConfig& cfg) {
                       << config.engine_type
                       << "\". Falling back to OpenCV DNN.\n";
         }
-        inference_engine =
-            std::make_unique<adas::yolo::OpenCVDNNEngine>(config.model_path);
+        inference_engine = std::make_unique<adas::yolo::OpenCVDNNEngine>(
+            config.model_path, config.confidence_threshold, 0.45f);
 
         if (auto* dnn_engine = dynamic_cast<adas::yolo::OpenCVDNNEngine*>(
                 inference_engine.get())) {
