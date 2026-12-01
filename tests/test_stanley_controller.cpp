@@ -864,6 +864,108 @@ int main() {
         std::cout << "[Test] confidence_threshold, stop-sign edge cropping, and exit trigger passed." << std::endl;
     }
 
+    // 20. Test stop_sign_cooldown_s preventing double-stopping at the same stop sign
+    {
+        adas::config::PerceptionConfig cfg_default;
+        assert(std::abs(cfg_default.stop_sign_cooldown_s - 5.0) < 1e-6);
+
+        nlohmann::json j = {{"stop_sign_cooldown_s", 0.25}};
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.stop_sign_cooldown_s - 0.25) < 1e-6);
+
+        nlohmann::json j_out = cfg;
+        assert(j_out.contains("stop_sign_cooldown_s"));
+        assert(std::abs(j_out["stop_sign_cooldown_s"].get<double>() - 0.25) < 1e-6);
+
+        cfg.num_poses = 5;
+        cfg.path_step_size = 0.1;
+        cfg.cruise_velocity = 20.0;
+        cfg.enable_stop_signs = true;
+        cfg.stop_sign_distance = 2.0;
+        cfg.stop_sign_buffer = 0.3;
+        cfg.stop_sign_hold_time_s = 0.1;
+        cfg.stop_sign_min_velocity = 15.0;
+
+        adas::planning::Planner planner(cfg);
+        adas::core::WorldModel wm;
+        adas::core::TrackedObject sign;
+        sign.label = "stop sign";
+        sign.position.x = 0.32;
+        wm.obstacles.push_back(sign);
+
+        // Triggers STOPPED
+        auto t_stop = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(t_stop.points[0].target_velocity == 0.0);
+
+        // Hold expires -> PROCEEDING
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        auto t_proceed = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::PROCEEDING);
+        assert(t_proceed.points[0].target_velocity == 20.0);
+
+        // Simulate 1-frame YOLO flicker dropping the sign -> transitions to CRUISING
+        wm.obstacles.clear();
+        planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+
+        // Re-detect the same stop sign during cooldown -> MUST NOT stop or slow down again
+        wm.obstacles.push_back(sign);
+        auto t_cooldown = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_cooldown.points[0].target_velocity == 20.0);
+
+        // Wait past cooldown -> new stop sign triggers STOPPED again
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        auto t_after = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(t_after.points[0].target_velocity == 0.0);
+
+        std::cout << "[Test] stop_sign_cooldown_s double-stop prevention passed." << std::endl;
+    }
+
+    // 21. Test Orchestrator::apply_manual_key keyboard manual controls
+    {
+        double vel = 0.0;
+        double steer = 0.0;
+        bool brake = false;
+        const double max_steer = 0.5235987755982988;
+
+        // Speed increase ('w') & decrease ('s') clamped to [0, 100]
+        assert(adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 5.0) < 1e-6 && !brake);
+        assert(adas::core::Orchestrator::apply_manual_key('W', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 10.0) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 5.0) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 0.0) < 1e-6);
+
+        // Steering left ('a'), right ('d'), clamping, and center ('c')
+        assert(adas::core::Orchestrator::apply_manual_key('a', vel, steer, brake, max_steer));
+        assert(steer < 0.0);
+        assert(adas::core::Orchestrator::apply_manual_key('d', vel, steer, brake, max_steer));
+        assert(std::abs(steer) < 1e-6);
+        for (int i = 0; i < 10; ++i) {
+            adas::core::Orchestrator::apply_manual_key('d', vel, steer, brake, max_steer);
+        }
+        assert(std::abs(steer - max_steer) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('c', vel, steer, brake, max_steer));
+        assert(std::abs(steer) < 1e-6);
+
+        // Emergency stop (' ' / 'x')
+        adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer);
+        assert(vel > 0.0);
+        assert(adas::core::Orchestrator::apply_manual_key(' ', vel, steer, brake, max_steer));
+        assert(vel == 0.0 && brake == true);
+        assert(adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer));
+        assert(vel == 5.0 && brake == false);
+
+        std::cout << "[Test] Orchestrator::apply_manual_key manual controls passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

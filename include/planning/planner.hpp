@@ -24,9 +24,12 @@ class Planner {
     double stop_sign_buffer{0.3};
     double stop_sign_hold_time_s{1.0};
     double stop_sign_min_velocity{15.0};
+    double stop_sign_cooldown_s{5.0};
 
     StopSignState stop_state_{StopSignState::CRUISING};
     std::chrono::steady_clock::time_point stop_start_time_{};
+    bool has_stopped_for_sign_{false};
+    std::chrono::steady_clock::time_point stop_cooldown_start_{};
     bool approaching_stop_sign_{false};
     double last_stop_sign_dist_{0.0};
     int missed_stop_sign_frames_{0};
@@ -41,6 +44,7 @@ class Planner {
     StopSignState get_stop_sign_state() const { return stop_state_; }
     void reset_stop_sign_state() {
         stop_state_ = StopSignState::CRUISING;
+        has_stopped_for_sign_ = false;
         approaching_stop_sign_ = false;
         last_stop_sign_dist_ = 0.0;
         missed_stop_sign_frames_ = 0;
