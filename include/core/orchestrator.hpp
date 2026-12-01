@@ -83,7 +83,11 @@ class Orchestrator {
         stop_webserver();
     }
 
-    int run();
+    static bool apply_manual_key(int key, double& velocity,
+                                 double& steering_angle, bool& emergency_brake,
+                                 double max_steering_angle);
+
+    int run(bool manual_mode = false);
 };
 
 }  // namespace adas::core

@@ -925,6 +925,47 @@ int main() {
         std::cout << "[Test] stop_sign_cooldown_s double-stop prevention passed." << std::endl;
     }
 
+    // 21. Test Orchestrator::apply_manual_key keyboard manual controls
+    {
+        double vel = 0.0;
+        double steer = 0.0;
+        bool brake = false;
+        const double max_steer = 0.5235987755982988;
+
+        // Speed increase ('w') & decrease ('s') clamped to [0, 100]
+        assert(adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 5.0) < 1e-6 && !brake);
+        assert(adas::core::Orchestrator::apply_manual_key('W', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 10.0) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 5.0) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 0.0) < 1e-6);
+
+        // Steering left ('a'), right ('d'), clamping, and center ('c')
+        assert(adas::core::Orchestrator::apply_manual_key('a', vel, steer, brake, max_steer));
+        assert(steer < 0.0);
+        assert(adas::core::Orchestrator::apply_manual_key('d', vel, steer, brake, max_steer));
+        assert(std::abs(steer) < 1e-6);
+        for (int i = 0; i < 10; ++i) {
+            adas::core::Orchestrator::apply_manual_key('d', vel, steer, brake, max_steer);
+        }
+        assert(std::abs(steer - max_steer) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('c', vel, steer, brake, max_steer));
+        assert(std::abs(steer) < 1e-6);
+
+        // Emergency stop (' ' / 'x')
+        adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer);
+        assert(vel > 0.0);
+        assert(adas::core::Orchestrator::apply_manual_key(' ', vel, steer, brake, max_steer));
+        assert(vel == 0.0 && brake == true);
+        assert(adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer));
+        assert(vel == 5.0 && brake == false);
+
+        std::cout << "[Test] Orchestrator::apply_manual_key manual controls passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

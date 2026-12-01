@@ -24,6 +24,7 @@ enum mode {
     ROAD_OBJECT_DEMO,
     YOLO_LIVE_DEMO,
     ADAS_DEMO,
+    MANUAL_MODE,
 };
 
 int main(int argc, char** argv) {
@@ -66,6 +67,8 @@ int main(int argc, char** argv) {
         mode = YOLO_LIVE_DEMO;
     } else if (arg_mode == "adas_demo") {
         mode = ADAS_DEMO;
+    } else if (arg_mode == "manual_mode") {
+        mode = MANUAL_MODE;
     } else {
         std::cout << "Invalid mode selection" << std::endl;
         return -1;
@@ -189,6 +192,21 @@ int main(int argc, char** argv) {
 
             adas::core::Orchestrator orchestrator(config);
             return orchestrator.run();
+        }
+        case MANUAL_MODE: {
+            if (argc < 2 || argc > 3) {
+                std::cout << "Usage: adas_stack manual_mode [config_file]"
+                          << std::endl;
+                return -1;
+            }
+
+            std::string config_file =
+                (argc == 3) ? argv[2] : "config/adas_demo.json";
+            adas::config::PerceptionConfig config =
+                adas::config::load_config(config_file);
+
+            adas::core::Orchestrator orchestrator(config);
+            return orchestrator.run(true);
         }
     }
 
