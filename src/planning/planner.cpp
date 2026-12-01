@@ -14,7 +14,8 @@ Planner::Planner(const adas::config::PerceptionConfig& config)
       stop_sign_distance(config.stop_sign_distance),
       stop_sign_buffer(config.stop_sign_buffer),
       stop_sign_hold_time_s(config.stop_sign_hold_time_s),
-      stop_sign_min_velocity(config.stop_sign_min_velocity) {}
+      stop_sign_min_velocity(config.stop_sign_min_velocity),
+      stop_sign_cooldown_s(config.stop_sign_cooldown_s) {}
 
 adas::core::Trajectory Planner::plan_trajectory(
     const adas::core::WorldModel& world_model) {
@@ -46,6 +47,17 @@ adas::core::Trajectory Planner::plan_trajectory(
 
         switch (stop_state_) {
             case StopSignState::CRUISING:
+                if (has_stopped_for_sign_) {
+                    double cooldown_elapsed_s =
+                        std::chrono::duration<double>(now - stop_cooldown_start_)
+                            .count();
+                    if (cooldown_elapsed_s < stop_sign_cooldown_s) {
+                        approaching_stop_sign_ = false;
+                        missed_stop_sign_frames_ = 0;
+                        break;
+                    }
+                    has_stopped_for_sign_ = false;
+                }
                 if (nearest_stop_sign_dist.has_value()) {
                     double sign_dist = nearest_stop_sign_dist.value();
                     double dist_to_stop = sign_dist - stop_sign_buffer;
@@ -94,6 +106,8 @@ adas::core::Trajectory Planner::plan_trajectory(
                     stop_state_ = nearest_stop_sign_dist.has_value()
                                       ? StopSignState::PROCEEDING
                                       : StopSignState::CRUISING;
+                    has_stopped_for_sign_ = true;
+                    stop_cooldown_start_ = now;
                     approaching_stop_sign_ = false;
                     missed_stop_sign_frames_ = 0;
                 }
