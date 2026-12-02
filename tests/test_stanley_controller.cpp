@@ -966,6 +966,99 @@ int main() {
         std::cout << "[Test] Orchestrator::apply_manual_key manual controls passed." << std::endl;
     }
 
+    // =========================================================================
+    // Test 22: Remote Force Stop WebSocket protocol + Orchestrator enforcement
+    // =========================================================================
+    {
+        std::cout << "\n--- Test 22: Remote Force Stop WebSocket & Orchestrator ---" << std::endl;
+
+        adas::streaming::WebSocketStreamer ws;
+        int callback_count = 0;
+        bool last_cb_state = false;
+        ws.set_force_stop_callback([&](bool engaged) {
+            ++callback_count;
+            last_cb_state = engaged;
+        });
+
+        assert(!ws.is_force_stop());
+
+        // Malformed / unrelated JSON must be ignored and leave state unchanged
+        ws.handle_incoming_payload("not valid json");
+        ws.handle_incoming_payload(R"({"type":"ping","value":true})");
+        ws.handle_incoming_payload(R"({"type":"force_stop","force_stop":"yes"})");
+        assert(!ws.is_force_stop());
+        assert(callback_count == 0);
+
+        // Engage Force Stop JSON
+        ws.handle_incoming_payload(
+            R"({"type":"force_stop","force_stop":true,"timestamp_us":1733110767123456})");
+        assert(ws.is_force_stop());
+        assert(callback_count == 1);
+        assert(last_cb_state == true);
+
+        // Release Force Stop JSON
+        ws.handle_incoming_payload(
+            R"({"type":"force_stop","force_stop":false,"timestamp_us":1733110768123456})");
+        assert(!ws.is_force_stop());
+        assert(callback_count == 2);
+        assert(last_cb_state == false);
+
+        // Verify Orchestrator wiring via its WebSocketStreamer
+        adas::config::PerceptionConfig orch_cfg;
+        orch_cfg.enable_webserver = false;
+        adas::core::Orchestrator orch(orch_cfg);
+        assert(!orch.is_force_stop_active());
+        assert(orch.get_streamer() != nullptr);
+
+        adas::core::WorldModel wm;
+        wm.trajectory.is_emergency_stop = false;
+        adas::core::VehicleControlCommand cmd;
+        cmd.target_velocity = 42.0;
+        cmd.target_steering_angle = 0.25;
+        cmd.target_acceleration = 1.5;
+        cmd.emergency_brake = false;
+
+        // When inactive, enforce_force_stop preserves computed control command
+        orch.enforce_force_stop(wm, cmd);
+        assert(std::abs(cmd.target_velocity - 42.0) < 1e-6);
+        assert(std::abs(cmd.target_steering_angle - 0.25) < 1e-6);
+        assert(!cmd.emergency_brake);
+        assert(!wm.trajectory.is_emergency_stop);
+
+        // Engage through incoming WebSocket payload -> immediately active on Orchestrator
+        orch.get_streamer()->handle_incoming_payload(
+            R"({"type":"force_stop","force_stop":true,"timestamp_us":1733110769000000})");
+        assert(orch.is_force_stop_active());
+
+        wm.control_command = cmd;
+        orch.enforce_force_stop(wm, cmd);
+        assert(std::abs(cmd.target_velocity) < 1e-9);
+        assert(std::abs(cmd.target_steering_angle) < 1e-9);
+        assert(std::abs(cmd.target_acceleration) < 1e-9);
+        assert(cmd.emergency_brake == true);
+        assert(wm.trajectory.is_emergency_stop == true);
+        assert(wm.control_command.has_value());
+        assert(wm.control_command->emergency_brake == true);
+        assert(std::abs(wm.control_command->target_velocity) < 1e-9);
+
+        // Release through incoming WebSocket payload -> restores normal operation
+        orch.get_streamer()->handle_incoming_payload(
+            R"({"type":"force_stop","force_stop":false,"timestamp_us":1733110770000000})");
+        assert(!orch.is_force_stop_active());
+
+        adas::core::WorldModel wm2;
+        adas::core::VehicleControlCommand cmd2;
+        cmd2.target_velocity = 30.0;
+        cmd2.target_steering_angle = -0.1;
+        cmd2.emergency_brake = false;
+        orch.enforce_force_stop(wm2, cmd2);
+        assert(std::abs(cmd2.target_velocity - 30.0) < 1e-6);
+        assert(!cmd2.emergency_brake);
+        assert(!wm2.trajectory.is_emergency_stop);
+
+        std::cout << "[Test] Remote Force Stop WebSocket & Orchestrator passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

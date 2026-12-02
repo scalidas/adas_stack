@@ -13,6 +13,7 @@
 #include <websocketpp/server.hpp>
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <set>
@@ -73,6 +74,12 @@ public:
   void on_open(ConnectionHdl hdl);
   void on_close(ConnectionHdl hdl);
   void on_message(ConnectionHdl hdl, MessagePtr msg);
+  void handle_incoming_payload(const std::string &payload);
+
+  // Remote Force Stop (E-Stop) state & callback
+  bool is_force_stop() const;
+  void set_force_stop(bool active);
+  void set_force_stop_callback(std::function<void(bool)> callback);
 
   // Diagnostics & Getters
   size_t get_active_client_count() const;
@@ -100,6 +107,9 @@ private:
 
   std::thread server_thread_;
   std::atomic<bool> is_running_{false};
+  std::atomic<bool> force_stop_{false};
+  std::function<void(bool)> force_stop_callback_;
+  mutable std::mutex callback_mutex_;
 };
 
 } // namespace adas::streaming

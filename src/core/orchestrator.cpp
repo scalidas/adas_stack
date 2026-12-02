@@ -42,19 +42,55 @@ void adas::core::Orchestrator::broadcast_world_model(
     }
 }
 
-adas::core::VehicleControlCommand adas::core::Orchestrator::stop_vehicle() {
+adas::core::VehicleControlCommand adas::core::Orchestrator::make_stop_command() {
     adas::core::VehicleControlCommand stop_cmd;
     stop_cmd.timestamp_us = adas::core::get_current_timestamp_us();
     stop_cmd.target_steering_angle = 0.0;
     stop_cmd.target_velocity = 0.0;
     stop_cmd.target_acceleration = 0.0;
     stop_cmd.emergency_brake = true;
-
-#ifdef ADAS_ENABLE_MCU_LINK
-    bool result = mcu_link.send(stop_cmd);
-    (void)result;
-#endif
     return stop_cmd;
+}
+
+bool adas::core::Orchestrator::send_control_command(
+    const adas::core::VehicleControlCommand& cmd) {
+    std::lock_guard<std::mutex> lock(mcu_mutex_);
+#ifdef ADAS_ENABLE_MCU_LINK
+    return mcu_link.send(cmd);
+#else
+    return true;
+#endif
+}
+
+adas::core::VehicleControlCommand adas::core::Orchestrator::stop_vehicle() {
+    adas::core::VehicleControlCommand stop_cmd = make_stop_command();
+    bool result = send_control_command(stop_cmd);
+    return stop_cmd;
+}
+
+bool adas::core::Orchestrator::is_force_stop_active() const {
+    return remote_force_stop_.load();
+}
+
+void adas::core::Orchestrator::on_force_stop(bool engaged) {
+    remote_force_stop_.store(engaged);
+    if (engaged) {
+        std::cout << "[Orchestrator] Remote Force Stop ENGAGED - commanding MCU stop immediately." << std::endl;
+        stop_vehicle();
+    } else {
+        std::cout << "[Orchestrator] Remote Force Stop RELEASED." << std::endl;
+    }
+}
+
+void adas::core::Orchestrator::enforce_force_stop(
+    adas::core::WorldModel& world_model,
+    adas::core::VehicleControlCommand& control_cmd) const {
+    if (!is_force_stop_active()) {
+        return;
+    }
+    control_cmd = make_stop_command();
+    world_model.trajectory.is_emergency_stop = true;
+    world_model.control_command = control_cmd;
 }
 
 bool adas::core::Orchestrator::apply_manual_key(int key, double& velocity,
@@ -121,8 +157,7 @@ int adas::core::Orchestrator::run(bool manual_mode) {
         return -1;
     }
 
-    const std::string window_name =
-        manual_mode ? "ADAS Manual Mode" : "ADAS Perception Engine Live Demo";
+    const std::string window_name ="ADAS Perception Engine Live Demo";
     cv::namedWindow(window_name, cv::WINDOW_AUTOSIZE);
 
     cv::Mat raw_frame;
@@ -198,6 +233,10 @@ int adas::core::Orchestrator::run(bool manual_mode) {
         // Compute vehicle control command (either keyboard manual or Stanley controller)
         adas::core::VehicleControlCommand control_cmd;
         if (manual_mode) {
+            if (is_force_stop_active()) {
+                manual_velocity = 0.0;
+                manual_brake = true;
+            }
             control_cmd.timestamp_us = adas::core::get_current_timestamp_us();
             control_cmd.target_steering_angle = manual_steering;
             control_cmd.target_velocity = manual_velocity;
@@ -208,6 +247,7 @@ int adas::core::Orchestrator::run(bool manual_mode) {
                 world_model.trajectory, world_model.ego_state);
         }
         world_model.control_command = control_cmd;
+        enforce_force_stop(world_model, control_cmd);
 
         //TODO: Move blocking webserver broadcast out of control loop
         // Serialize and broadcast worldmodel (with embedded control command) over network through webserver
@@ -216,11 +256,9 @@ int adas::core::Orchestrator::run(bool manual_mode) {
         }
 
 // Transmit to MCU via SPI
-#ifdef ADAS_ENABLE_MCU_LINK
-        bool result = mcu_link.send(control_cmd);
+        bool result = send_control_command(control_cmd);
         (void)result;
 //TODO: Handle SPI result failure if needed
-#endif
 
         if (enable_main_frequency_prints) {
             num_iterations++;
@@ -411,8 +449,20 @@ int adas::core::Orchestrator::run(bool manual_mode) {
                       control_cmd.emergency_brake ? "YES" : "NO");
         cv::putText(display_frame, hud_ctrl,
                     cv::Point(10, display_frame.rows - 8),
-                    cv::FONT_HERSHEY_SIMPLEX, 0.50, cv::Scalar(0, 255, 100), 1,
-                    cv::LINE_AA);
+                    cv::FONT_HERSHEY_SIMPLEX, 0.50,
+                    is_force_stop_active() ? cv::Scalar(80, 80, 255)
+                                           : cv::Scalar(0, 255, 100),
+                    1, cv::LINE_AA);
+
+        if (is_force_stop_active()) {
+            cv::rectangle(display_frame, cv::Point(0, 28),
+                          cv::Point(display_frame.cols, 58),
+                          cv::Scalar(0, 0, 200), cv::FILLED);
+            cv::putText(display_frame,
+                        "REMOTE FORCE STOP (E-STOP) ENGAGED - MCU COMMANDED TO 0",
+                        cv::Point(10, 48), cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                        cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+        }
 
         cv::imshow(window_name, display_frame);
 

@@ -282,10 +282,59 @@ void WebSocketStreamer::on_close(ConnectionHdl hdl) {
 }
 
 void WebSocketStreamer::on_message(ConnectionHdl /*hdl*/, MessagePtr msg) {
-    if (enable_logging_ && msg) {
-        std::cout << "[WebSocketStreamer] Received message: "
-                  << msg->get_payload() << std::endl;
+    if (!msg) {
+        return;
     }
+    const std::string& payload = msg->get_payload();
+    if (enable_logging_) {
+        std::cout << "[WebSocketStreamer] Received message: " << payload
+                  << std::endl;
+    }
+    handle_incoming_payload(payload);
+}
+
+void WebSocketStreamer::handle_incoming_payload(const std::string& payload) {
+    try {
+        auto j = nlohmann::json::parse(payload);
+        if (!j.is_object()) {
+            return;
+        }
+        if (j.value("type", std::string{}) == "force_stop" &&
+            j.contains("force_stop") && j["force_stop"].is_boolean()) {
+            const bool engaged = j["force_stop"].get<bool>();
+            force_stop_.store(engaged);
+            std::cout << "[WebSocketStreamer] Remote Force Stop "
+                      << (engaged ? "ENGAGED" : "RELEASED") << std::endl;
+
+            std::function<void(bool)> cb;
+            {
+                std::lock_guard<std::mutex> lock(callback_mutex_);
+                cb = force_stop_callback_;
+            }
+            if (cb) {
+                cb(engaged);
+            }
+        }
+    } catch (const std::exception& e) {
+        if (enable_logging_) {
+            std::cerr << "[WebSocketStreamer] Failed to parse message: "
+                      << e.what() << std::endl;
+        }
+    }
+}
+
+bool WebSocketStreamer::is_force_stop() const {
+    return force_stop_.load();
+}
+
+void WebSocketStreamer::set_force_stop(bool active) {
+    force_stop_.store(active);
+}
+
+void WebSocketStreamer::set_force_stop_callback(
+    std::function<void(bool)> callback) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    force_stop_callback_ = std::move(callback);
 }
 
 size_t WebSocketStreamer::get_active_client_count() const {

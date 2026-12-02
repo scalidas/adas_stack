@@ -1,5 +1,8 @@
 #pragma once
 
+#include <atomic>
+#include <mutex>
+
 #include "config/config.hpp"
 #include "controller/stanley_controller.hpp"
 #include "perception/perceptionengine.hpp"
@@ -25,8 +28,10 @@ class Orchestrator {
     #ifdef ADAS_ENABLE_MCU_LINK
     mcu_link::McuLink mcu_link;
     #endif
+    mutable std::mutex mcu_mutex_;
 
     State state;
+    std::atomic<bool> remote_force_stop_{false};
 
     // Camera
     int webcam_id;
@@ -45,7 +50,13 @@ class Orchestrator {
     void broadcast_world_model(const adas::core::WorldModel& world_model);
     streaming::WebSocketStreamer* get_streamer() const { return streamer.get(); }
 
+    static adas::core::VehicleControlCommand make_stop_command();
     adas::core::VehicleControlCommand stop_vehicle();
+    bool send_control_command(const adas::core::VehicleControlCommand& cmd);
+    bool is_force_stop_active() const;
+    void on_force_stop(bool engaged);
+    void enforce_force_stop(adas::core::WorldModel& world_model,
+                            adas::core::VehicleControlCommand& control_cmd) const;
     State get_state() const { return state; }
     void set_state(State s) { state = s; }
     bool is_stopped() const { return state == STOPPED; }
@@ -71,15 +82,22 @@ class Orchestrator {
                 // keep config.webcam_id
             }
         }
-        if (enable_webserver) {
-            start_webserver();
-        }
         #ifdef ADAS_ENABLE_MCU_LINK
         mcu_link = mcu_link::McuLink(cfg);
         #endif
+        if (streamer) {
+            streamer->set_force_stop_callback(
+                [this](bool engaged) { on_force_stop(engaged); });
+        }
+        if (enable_webserver) {
+            start_webserver();
+        }
     }
 
     ~Orchestrator() {
+        if (streamer) {
+            streamer->set_force_stop_callback(nullptr);
+        }
         stop_webserver();
     }
 

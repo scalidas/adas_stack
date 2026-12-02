@@ -19,9 +19,7 @@
 #include "perception/road_object.hpp"
 #include "yolo/inference_engine.hpp"
 
-// ---------------------------------------------------------------------------
-// Convenience macro — throws on CUDA error
-// ---------------------------------------------------------------------------
+
 #define CUDA_CHECK(call)                                                    \
     do {                                                                    \
         cudaError_t _err = (call);                                          \
@@ -35,9 +33,7 @@
 
 namespace adas::yolo {
 
-// ---------------------------------------------------------------------------
-// TRTLogger
-// ---------------------------------------------------------------------------
+
 void TRTLogger::log(nvinfer1::ILogger::Severity severity,
                     const char* msg) noexcept {
     if (severity > min_severity_) {
@@ -61,9 +57,7 @@ void TRTLogger::log(nvinfer1::ILogger::Severity severity,
     }
 }
 
-// ---------------------------------------------------------------------------
-// Constructors / Destructor
-// ---------------------------------------------------------------------------
+
 TensorRTEngine::TensorRTEngine(const std::string& model_path,
                                float conf_threshold, float nms_threshold)
     : conf_threshold_(conf_threshold), nms_threshold_(nms_threshold) {
@@ -80,9 +74,7 @@ TensorRTEngine::~TensorRTEngine() {
     device_buffers_.clear();
 }
 
-// ---------------------------------------------------------------------------
-// loadModel
-// ---------------------------------------------------------------------------
+
 bool TensorRTEngine::loadModel(const std::string& model_path) {
     is_loaded_ = false;
 
@@ -103,7 +95,7 @@ bool TensorRTEngine::loadModel(const std::string& model_path) {
         return false;
     }
 
-    // Try to load a cached plan first; fall back to building from ONNX
+    //Try to load a cached plan first; fall back to building from ONNX
     if (std::filesystem::exists(plan_path)) {
         std::cout << "[TensorRTEngine] Loading cached engine plan: "
                   << plan_path << "\n";
@@ -184,9 +176,6 @@ bool TensorRTEngine::loadModel(const std::string& model_path) {
     return true;
 }
 
-// ---------------------------------------------------------------------------
-// buildEngineFromONNX
-// ---------------------------------------------------------------------------
 bool TensorRTEngine::buildEngineFromONNX(const std::string& onnx_path,
                                          const std::string& plan_path) {
     // Builder
@@ -227,13 +216,13 @@ bool TensorRTEngine::buildEngineFromONNX(const std::string& onnx_path,
         return false;
     }
 
-    // Enable FP16 if the GPU supports it
+    //Enable FP16 if the GPU supports it
     if (builder->platformHasFastFp16()) {
         config->setFlag(nvinfer1::BuilderFlag::kFP16);
         std::cout << "[TensorRTEngine] FP16 precision enabled.\n";
     }
 
-    // Serialise and write plan to disk
+    //Serialise and write plan to disk
     std::unique_ptr<nvinfer1::IHostMemory> serialised(
         builder->buildSerializedNetwork(*network, *config));
     if (!serialised || serialised->size() == 0) {
@@ -260,9 +249,7 @@ bool TensorRTEngine::buildEngineFromONNX(const std::string& onnx_path,
     return engine_ != nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// loadEnginePlan
-// ---------------------------------------------------------------------------
+
 bool TensorRTEngine::loadEnginePlan(const std::string& plan_path) {
     std::ifstream file(plan_path, std::ios::binary | std::ios::ate);
     if (!file) {
@@ -281,9 +268,7 @@ bool TensorRTEngine::loadEnginePlan(const std::string& plan_path) {
     return engine_ != nullptr;
 }
 
-// ---------------------------------------------------------------------------
-// infer  (with per-stage timing, printed every 30 frames)
-// ---------------------------------------------------------------------------
+
 std::vector<adas::core::DetectedObject> TensorRTEngine::infer(
     const cv::Mat& frame) {
     std::vector<adas::core::DetectedObject> detections;
@@ -303,7 +288,7 @@ std::vector<adas::core::DetectedObject> TensorRTEngine::infer(
     constexpr uint32_t kLogInterval = 30; // print timing summary every N frames
 
     try {
-        // ---- 1. Pre-process: resize -> float [0,1] -> CHW layout -----------
+        // Preprocess
         cv::Mat resized;
         cv::resize(frame, resized, cv::Size(input_width_, input_height_));
 
@@ -320,28 +305,25 @@ std::vector<adas::core::DetectedObject> TensorRTEngine::infer(
 
         std::vector<float> input_blob(3 * channel_size);
         for (int c = 0; c < 3; ++c) {
-            // OpenCV channels are BGR; copy in BGR order (ONNX export from
-            // Ultralytics already handles the colour swap internally)
             std::memcpy(input_blob.data() + static_cast<size_t>(c) * channel_size,
                         channels[c].ptr<float>(),
                         channel_size * sizeof(float));
         }
 
-        // ---- 2. Host -> Device copy ----------------------------------------
+        //Copy to GPU
         CUDA_CHECK(cudaMemcpy(device_buffers_[static_cast<size_t>(input_binding_idx_)],
                               input_blob.data(), input_bytes,
                               cudaMemcpyHostToDevice));
 
-        // ---- 3. GPU inference ----------------------------------------------
+        //Execute inference
         if (!context_->executeV2(device_buffers_.data())) {
             std::cerr << "[TensorRTEngine] executeV2 failed.\n";
             return detections;
         }
-        // Synchronise so the timer reflects actual GPU work, not just kernel launch
         cudaDeviceSynchronize();
 
 
-        // ---- 4. Device -> Host copy ----------------------------------------
+        //Copy output back
         const size_t output_bytes =
             static_cast<size_t>(output_num_channels_) *
             static_cast<size_t>(output_num_anchors_) * sizeof(float);
@@ -352,7 +334,7 @@ std::vector<adas::core::DetectedObject> TensorRTEngine::infer(
 
         auto t4 = Clock::now();
 
-        // ---- 5. Post-process (CPU NMS + depth estimation) ------------------
+        //NMS and depth estimation
         detections = postprocess(host_output_buffer_.data(),
                                  output_num_channels_, output_num_anchors_,
                                  frame.cols, frame.rows);
@@ -366,11 +348,7 @@ std::vector<adas::core::DetectedObject> TensorRTEngine::infer(
 
     return detections;
 }
-// ---------------------------------------------------------------------------
-// postprocess — YOLOv8 output layout: [num_channels, num_anchors]
-//               channels 0-3: cx, cy, w, h (in input-space pixels)
-//               channels 4..N: per-class scores
-// ---------------------------------------------------------------------------
+
 std::vector<adas::core::DetectedObject> TensorRTEngine::postprocess(
     const float* data, int num_channels, int num_anchors, int frame_cols,
     int frame_rows) {
@@ -457,19 +435,8 @@ std::vector<adas::core::DetectedObject> TensorRTEngine::postprocess(
         if (class_real_heights_.count(cid)) {
             real_height = class_real_heights_.at(cid);
         } else {
-            switch (cid) {
-                case 0:  real_height = 1.70; break;  // person
-                case 1:  real_height = 1.00; break;  // bicycle
-                case 2:  real_height = 1.50; break;  // car
-                case 3:  real_height = 1.20; break;  // motorcycle
-                case 5:  real_height = 3.20; break;  // bus
-                case 7:  real_height = 3.00; break;  // truck
-                case 9:  real_height = 0.80; break;  // traffic light
-                case 11: real_height = 0.75; break;  // stop sign
-                case 39: real_height = 0.25; break;  // bottle
-                case 41: real_height = 0.10; break;  // cup
-                default: break;
-            }
+            //Fall back to something
+            real_height = 0.1;
         }
 
         if (obj.bounding_box.height > 0.0f) {
@@ -485,9 +452,7 @@ std::vector<adas::core::DetectedObject> TensorRTEngine::postprocess(
     return detections;
 }
 
-// ---------------------------------------------------------------------------
-// scaledIntrinsics
-// ---------------------------------------------------------------------------
+
 void TensorRTEngine::scaledIntrinsics(int frame_cols, int frame_rows,
                                       double& out_fx, double& out_fy,
                                       double& out_cx, double& out_cy) const {
