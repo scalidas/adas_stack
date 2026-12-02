@@ -1,0 +1,23 @@
+<?xml version="1.0"?>
+<opencv_storage>
+<src_points type_id="opencv-matrix">
+  <rows>4</rows>
+  <cols>1</cols>
+  <dt>"2f"</dt>
+  <data>
+    254. 243. 400. 241. 210. 394. 425. 391.</data></src_points>
+<dst_points type_id="opencv-matrix">
+  <rows>4</rows>
+  <cols>1</cols>
+  <dt>"2f"</dt>
+  <data>
+    224.6 153.2 415.4 153.2 224.6 380.0 415.4 380.0</data></dst_points>
+<homography type_id="opencv-matrix">
+  <rows>3</rows>
+  <cols>3</cols>
+  <dt>d</dt>
+  <data>
+    1.8152305749136726e+00 1.4480736808922668e+00 -5.6873129775479100e+02
+    3.4414045582914084e-02 3.1642071898702006e+00 -6.1030607271679786e+02
+    -2.9999358341600987e-05 2.7521802093221933e-03 1.0000000000000000e+00</data></homography>
+</opencv_storage>

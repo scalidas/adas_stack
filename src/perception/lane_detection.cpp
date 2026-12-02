@@ -45,7 +45,8 @@ RANSAC based polynomial fitting for lane lines
 */
 std::vector<adas::core::PolynomialLaneBoundary> fitLaneRANSAC(
     std::vector<cv::Point2f> input_points, int max_iters = 150,
-    float inlier_threshold_px = 10.0f, int min_inlier_count = 20) {
+    float inlier_threshold_px = 10.0f, int min_inlier_count = 20,
+    double max_curvature_c2 = 0.0025) {
     size_t initial_pts = input_points.size();
     int passes = 0;
 
@@ -69,6 +70,11 @@ std::vector<adas::core::PolynomialLaneBoundary> fitLaneRANSAC(
             auto candidate = fitPolynomialSVD(sample);
             if (!candidate.has_value())
                 continue;
+
+            if (max_curvature_c2 > 0.0 &&
+                std::abs(candidate->c2) > max_curvature_c2) {
+                continue;
+            }
 
             std::vector<cv::Point2f> current_inliers;
             std::vector<cv::Point2f> current_outliers;
@@ -101,6 +107,9 @@ std::vector<adas::core::PolynomialLaneBoundary> fitLaneRANSAC(
 
         auto lane = fitPolynomialSVD(best_inliers);
         if (!lane.has_value()) {
+            break;
+        }
+        if (max_curvature_c2 > 0.0 && std::abs(lane->c2) > max_curvature_c2) {
             break;
         }
         lanes.push_back(lane.value());
@@ -296,7 +305,8 @@ std::vector<adas::core::PolynomialLaneBoundary> detect_lanes(
     // Fit boundaries using RANSAC parameters from config
     auto lanes =
         fitLaneRANSAC(input_points, config.ransac_iterations,
-                      config.ransac_inlier_threshold, effective_min_inliers);
+                      config.ransac_inlier_threshold, effective_min_inliers,
+                      config.ransac_max_curvature);
     if (!lanes.empty()) {
         detected_boundaries.insert(detected_boundaries.end(), lanes.begin(),
                                    lanes.end());

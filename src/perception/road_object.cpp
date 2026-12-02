@@ -67,6 +67,17 @@ adas::core::TrackedObject RoadObject::process() const {
     // Pinhole camera depth equation: Z = (fy * H_real) / h_pixels
     double z_depth = (fy_ * real_height_m_) / static_cast<double>(h_pixels);
 
+    // Stop signs are roughly square/octagonal (width == height). When the camera is
+    // pitched downward or the top/bottom edge clips the sign, h_pixels shrinks and
+    // overestimates depth; using the smaller depth from width/height guards against
+    // vertical foreshortening and top/bottom edge cropping.
+    float w_pixels = detected_obj_.bounding_box.width;
+    if (detected_obj_.label == "stop sign" && w_pixels > 0.0f && fx_ > 0.0) {
+        double z_from_width =
+            (fx_ * real_height_m_) / static_cast<double>(w_pixels);
+        z_depth = std::min(z_depth, z_from_width);
+    }
+
     // Bounding box center coordinates
     double u_center =
         detected_obj_.bounding_box.x + detected_obj_.bounding_box.width / 2.0;

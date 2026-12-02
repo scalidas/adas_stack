@@ -13,6 +13,9 @@
 namespace adas::core {
 
 class Orchestrator {
+   public:
+    enum State { STOPPED, CRUISE };
+
    private:
     config::PerceptionConfig config;
     perception::PerceptionEngine perception_engine;
@@ -23,7 +26,6 @@ class Orchestrator {
     mcu_link::McuLink mcu_link;
     #endif
 
-    enum State { STOPPED, CRUISE };
     State state;
 
     // Camera
@@ -36,11 +38,17 @@ class Orchestrator {
     bool enable_main_frequency_prints;
 
    public:
+
     bool start_webserver();
     void stop_webserver();
     bool is_webserver_running() const;
     void broadcast_world_model(const adas::core::WorldModel& world_model);
     streaming::WebSocketStreamer* get_streamer() const { return streamer.get(); }
+
+    adas::core::VehicleControlCommand stop_vehicle();
+    State get_state() const { return state; }
+    void set_state(State s) { state = s; }
+    bool is_stopped() const { return state == STOPPED; }
 
     explicit Orchestrator(const adas::config::PerceptionConfig& cfg)
         : config(cfg),
@@ -75,7 +83,11 @@ class Orchestrator {
         stop_webserver();
     }
 
-    int run();
+    static bool apply_manual_key(int key, double& velocity,
+                                 double& steering_angle, bool& emergency_brake,
+                                 double max_steering_angle);
+
+    int run(bool manual_mode = false);
 };
 
 }  // namespace adas::core

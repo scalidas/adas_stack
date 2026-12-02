@@ -1,6 +1,8 @@
 #include "controller/stanley_controller.hpp"
+#include "core/orchestrator.hpp"
 #include "perception/lane_detection.hpp"
 #include "perception/perceptionengine.hpp"
+#include "perception/road_object.hpp"
 #include "planning/planner.hpp"
 #include "streaming/websocket_streamer.hpp"
 #include <cassert>
@@ -426,7 +428,7 @@ int main() {
             assert(traj_angled.points[i].yaw > 0.0); // pointing right in direction of travel
         }
 
-        // C. Test BEV pixel model extrapolation with lookahead_distance
+        // C. Test BEV pixel model smooth blind-zone connection with lookahead_distance
         // Centerline in BEV pixels: c0 = 350.0 (shifted 30 pixels right of vehicle center 320.0),
         // c1 = -0.05 (tilts to the right as forward distance increases / as y_bev decreases)
         adas::core::WorldModel wm_bev;
@@ -434,20 +436,19 @@ int main() {
         auto traj_bev = planner.plan_trajectory(wm_bev);
         assert(traj_bev.points.size() == 5);
 
-        // At x = 0 (front of car), distance to bottom of camera frame is lookahead_distance (0.4m).
-        // METERS_PER_BEV_PIXEL = 0.00084.
-        // y_bev(0) = 480.0 - ((0.0 - 0.4) / 0.00084) = 480.0 + 476.19 = 956.19 (extrapolated behind camera frame).
-        // x_bev(956.19) = 350.0 - 0.05 * 956.19 = 302.19
-        // y(0) = (302.19 - 320.0) * 0.00084 = -0.01496m
-        double expected_y0 = ( (350.0 - 0.05 * (480.0 + 0.4 / 0.00084)) - 320.0 ) * 0.00084;
-        assert(std::abs(traj_bev.points[0].y - expected_y0) < 1e-4);
+        // Pose 0 connects smoothly from vehicle origin (0, 0) toward visible BEV anchor (y_bev = 260)
+        assert(std::abs(traj_bev.points[0].y) < 1e-6);
+        // Pose 3 (x = 0.6 >= x_anchor = 0.5848) evaluates directly on the BEV polynomial
+        double yb_3 = 480.0 - (0.6 - 0.4) / 0.00084;
+        double expected_y3 = ((350.0 - 0.05 * yb_3) - 320.0) * 0.00084;
+        assert(std::abs(traj_bev.points[3].y - expected_y3) < 1e-4);
 
         // All poses have yaw pointing in direction of travel
         for (size_t i = 0; i < traj_bev.points.size(); ++i) {
             assert(traj_bev.points[i].yaw > 0.0); // positive yaw pointing in direction of travel
         }
 
-        std::cout << "[Test] lookahead_distance model extrapolation and pose yaw calculation passed." << std::endl;
+        std::cout << "[Test] lookahead_distance smooth blind-zone connection and pose yaw calculation passed." << std::endl;
     }
 
     // 12. Test default_lane_width_m and max_lost_lane_frames config serialization
@@ -553,6 +554,416 @@ int main() {
         assert(std::abs(lane_opt2->right_boundary.c1 - lane_opt2->left_boundary.c1) < 1e-4);
 
         std::cout << "[Test] Single-line synthesis and temporal persistence passed." << std::endl;
+    }
+
+    // 14. Test stanley_k JSON parsing and turn-approach steering direction (adas_demo scenario)
+    {
+        nlohmann::json j = {
+            {"stanley_k", 2.0},
+            {"max_steering_angle", 0.52},
+            {"lookahead_distance", 0.3},
+            {"cruise_velocity", 20.0},
+            {"num_poses", 10},
+            {"path_step_size", 0.1}
+        };
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.stanley_k - 2.0) < 1e-6);
+        assert(std::abs(cfg.max_steering_angle - 0.52) < 1e-6);
+
+        adas::planning::Planner planner(cfg);
+        adas::controller::StanleyController controller(cfg);
+
+        // A. Approaching a RIGHT turn: straight near bottom (y_bev=340..420), curving right ahead (y_bev=140..260)
+        // Polynomial fit: x_bev(y_bev) = 598.125 - 1.61905 * y_bev + 0.00230655 * y_bev^2
+        // Previously, extrapolating backwards to y_bev=837 produced -62 deg LEFT steering!
+        adas::core::WorldModel wm_right_turn;
+        wm_right_turn.current_lane.lane_id = 1;
+        wm_right_turn.current_lane.centerline = {
+            .c0 = 598.125,
+            .c1 = -1.61904762,
+            .c2 = 0.00230654762
+        };
+        auto traj_right_turn = planner.plan_trajectory(wm_right_turn);
+        auto cmd_right_turn = controller.compute_control_command(traj_right_turn);
+        assert(traj_right_turn.points[0].yaw > 0.0);
+        assert(cmd_right_turn.target_steering_angle > 0.0); // MUST steer right (+)
+
+        // B. Approaching a LEFT turn (mirrored across x_bev = 320.0)
+        // x_bev_left(y) = 640.0 - x_bev_right(y)
+        adas::core::WorldModel wm_left_turn;
+        wm_left_turn.current_lane.lane_id = 1;
+        wm_left_turn.current_lane.centerline = {
+            .c0 = 640.0 - 598.125,
+            .c1 = 1.61904762,
+            .c2 = -0.00230654762
+        };
+        auto traj_left_turn = planner.plan_trajectory(wm_left_turn);
+        auto cmd_left_turn = controller.compute_control_command(traj_left_turn);
+        assert(traj_left_turn.points[0].yaw < 0.0);
+        assert(cmd_left_turn.target_steering_angle < 0.0); // MUST steer left (-)
+        assert(std::abs(cmd_right_turn.target_steering_angle + cmd_left_turn.target_steering_angle) < 1e-6);
+
+        // C. Left turn where top-edge intercept c0 happens to be near 0.0 (e.g. c0 = 5.0) with lane_id = 1
+        adas::core::WorldModel wm_left_zero_c0;
+        wm_left_zero_c0.current_lane.lane_id = 1;
+        wm_left_zero_c0.current_lane.centerline = {
+            .c0 = 5.0,
+            .c1 = 1.61904762,
+            .c2 = -0.00230654762
+        };
+        auto traj_zero_c0 = planner.plan_trajectory(wm_left_zero_c0);
+        auto cmd_zero_c0 = controller.compute_control_command(traj_zero_c0);
+        assert(cmd_zero_c0.target_steering_angle < 0.0); // Still detected as BEV pixels and steers left
+
+        std::cout << "[Test] stanley_k JSON parsing and turn-approach steering direction passed." << std::endl;
+    }
+
+    // 15. Test ransac_max_curvature config and bogus high-curvature U-loop rejection
+    {
+        adas::config::PerceptionConfig cfg;
+        assert(std::abs(cfg.ransac_max_curvature - 0.0025) < 1e-6);
+
+        nlohmann::json j = {{"ransac_max_curvature", 0.0025}};
+        adas::config::PerceptionConfig cfg_loaded;
+        adas::config::from_json(j, cfg_loaded);
+        assert(std::abs(cfg_loaded.ransac_max_curvature - 0.0025) < 1e-6);
+
+        nlohmann::json j_out = cfg_loaded;
+        assert(j_out.contains("ransac_max_curvature"));
+        assert(std::abs(j_out["ransac_max_curvature"].get<double>() - 0.0025) < 1e-6);
+
+        // Synthetic BEV image with 1 normal right lane line + 1 overly curved bogus U-shape (c2 = 0.004 > 0.0025)
+        cv::Mat bev = cv::Mat::zeros(480, 640, CV_8UC3);
+        // Valid right lane: gentle curve c2 = -0.001
+        for (int y = 20; y < 440; ++y) {
+            double dy = y - 240.0;
+            int cx = static_cast<int>(std::round(440.0 - 0.001 * dy * dy));
+            for (int dx = -4; dx <= 4; ++dx) {
+                if (cx + dx >= 0 && cx + dx < 640) {
+                    bev.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+                }
+            }
+        }
+        // Extreme U-loop on left: c2 = +0.005 (exceeds ransac_max_curvature = 0.0025)
+        for (int y = 40; y < 440; ++y) {
+            double dy = y - 240.0;
+            int cx = static_cast<int>(std::round(60.0 + 0.005 * dy * dy));
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (cx + dx >= 0 && cx + dx < 640) {
+                    bev.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+                }
+            }
+        }
+
+        cfg.white_pixel_threshold = 200;
+        cfg.ransac_iterations = 80;
+        cfg.ransac_inlier_threshold = 15.0f;
+        cfg.min_inlier_count = 300;
+        cfg.ransac_max_curvature = 0.0025;
+
+        auto lanes = adas::perception::detect_lanes(bev, cfg);
+        assert(lanes.size() == 1); // Only the valid lane accepted; extreme U-loop rejected
+        assert(std::abs(lanes[0].c2) <= cfg.ransac_max_curvature);
+
+        std::cout << "[Test] ransac_max_curvature config and U-loop rejection passed." << std::endl;
+    }
+
+    // 16. Test steep curve single-line side classification, perpendicular offset, and split-tape guard
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.min_inlier_count = 50;
+        cfg.white_pixel_threshold = 200;
+        cfg.ransac_iterations = 80;
+        cfg.ransac_inlier_threshold = 15.0f;
+        cfg.default_lane_width_m = 0.27; // 0.27 / 0.00084 = ~321.4 px
+
+        adas::perception::PerceptionEngine engine(cfg);
+        engine.set_ipm(cv::Mat::eye(3, 3, CV_32F));
+
+        // A. Steep left-turn outer right line that has swept left of BEV center (eval_x < 320 at y=300)
+        // Line: x(y) = -100 + 1.0 * y -> at y=300, eval_x = 200 (< 320), slope = +1.0 (> 0.35)
+        // Must be classified as RIGHT (outer) boundary and shifted left perpendicularly by 0.5 * W * sqrt(2)
+        cv::Mat bev_steep_left = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 120; y < 440; ++y) {
+            int cx = y - 100;
+            for (int dx = -3; dx <= 3; ++dx) {
+                if (cx + dx >= 0 && cx + dx < 640) {
+                    bev_steep_left.at<cv::Vec3b>(y, cx + dx) = cv::Vec3b(255, 255, 255);
+                }
+            }
+        }
+
+        auto lane_steep = engine.process_lanes(bev_steep_left);
+        assert(lane_steep.has_value());
+        // Detected line at x(300) ~ 200 must be right_boundary, NOT left_boundary
+        assert(std::abs(lane_steep->right_boundary.evaluate(300.0) - 200.0) < 10.0);
+        // Expected perpendicular horizontal shift = 0.5 * (0.27/0.00084) * sqrt(1 + 1^2) ~ 227.3 px
+        double expected_center_x = 200.0 - 0.5 * (0.27 / 0.00084) * std::sqrt(2.0);
+        assert(std::abs(lane_steep->centerline.evaluate(300.0) - expected_center_x) < 15.0);
+        assert(std::abs(lane_steep->lane_width - 0.27) < 0.01);
+
+        // B. Two lines placed implausibly close (60 px apart < 0.55 * 321.4 px) should NOT corrupt lane width
+        engine.reset_lane_tracker();
+        cv::Mat bev_narrow = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 80; y < 440; ++y) {
+            for (int dx = -2; dx <= 2; ++dx) {
+                bev_narrow.at<cv::Vec3b>(y, 400 + dx) = cv::Vec3b(255, 255, 255);
+                bev_narrow.at<cv::Vec3b>(y, 460 + dx) = cv::Vec3b(255, 255, 255);
+            }
+        }
+        auto lane_narrow = engine.process_lanes(bev_narrow);
+        assert(lane_narrow.has_value());
+        // Rejected bogus 60px width, fell back to default 0.27m width
+        assert(std::abs(lane_narrow->lane_width - 0.27) < 0.01);
+
+        std::cout << "[Test] Steep curve classification, perpendicular offset, and split-tape guard passed." << std::endl;
+    }
+
+    // 17. Test stop_sign_min_velocity ramp floor (ramping down to 15 before stopping)
+    {
+        adas::config::PerceptionConfig cfg;
+        assert(std::abs(cfg.stop_sign_min_velocity - 15.0) < 1e-6);
+
+        nlohmann::json j = {{"stop_sign_min_velocity", 15.0}};
+        adas::config::PerceptionConfig cfg_loaded;
+        adas::config::from_json(j, cfg_loaded);
+        assert(std::abs(cfg_loaded.stop_sign_min_velocity - 15.0) < 1e-6);
+
+        cfg.num_poses = 5;
+        cfg.path_step_size = 0.2;
+        cfg.cruise_velocity = 20.0;
+        cfg.enable_stop_signs = true;
+        cfg.stop_sign_distance = 2.0;
+        cfg.stop_sign_buffer = 0.4;
+        cfg.stop_sign_hold_time_s = 1.0;
+
+        adas::planning::Planner planner(cfg);
+        adas::core::WorldModel wm;
+        adas::core::TrackedObject sign;
+        sign.label = "stop sign";
+
+        // Midpoint of deceleration zone (1.2m -> d_rem=0.8m, ratio=0.5 -> 15 + 5*0.5 = 17.5)
+        sign.position.x = 1.2;
+        wm.obstacles.push_back(sign);
+        auto traj_mid = planner.plan_trajectory(wm);
+        assert(std::abs(traj_mid.points[0].target_velocity - 17.5) < 1e-4);
+
+        // Very close to stop buffer (0.5m -> d_rem=0.1m, ratio=0.0625 -> stays above 15.0)
+        wm.obstacles[0].position.x = 0.5;
+        auto traj_near = planner.plan_trajectory(wm);
+        assert(traj_near.points[0].target_velocity >= 15.0);
+        assert(std::abs(traj_near.points[0].target_velocity - 15.3125) < 1e-4);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+
+        // Reaches stopping threshold (0.42m -> STOPPED -> target_velocity = 0.0)
+        wm.obstacles[0].position.x = 0.42;
+        auto traj_stop = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(traj_stop.points[0].target_velocity == 0.0);
+
+        std::cout << "[Test] stop_sign_min_velocity ramp floor and stop passed." << std::endl;
+    }
+
+    // 18. Test Orchestrator STOP state and stop_vehicle command generation
+    {
+        adas::config::PerceptionConfig cfg;
+        cfg.enable_webserver = false;
+        cfg.mcu_link_enabled = false;
+
+        adas::core::Orchestrator orch(cfg);
+        assert(!orch.is_stopped());
+        assert(orch.get_state() == adas::core::Orchestrator::CRUISE);
+
+        orch.set_state(adas::core::Orchestrator::STOPPED);
+        assert(orch.is_stopped());
+        assert(orch.get_state() == adas::core::Orchestrator::STOPPED);
+
+        auto stop_cmd = orch.stop_vehicle();
+        assert(stop_cmd.target_velocity == 0.0);
+        assert(stop_cmd.target_steering_angle == 0.0);
+        assert(stop_cmd.emergency_brake == true);
+
+        orch.set_state(adas::core::Orchestrator::CRUISE);
+        assert(!orch.is_stopped());
+
+        std::cout << "[Test] Orchestrator STOP state and stop_vehicle command passed." << std::endl;
+    }
+
+    // 19. Test confidence_threshold config, RoadObject stop-sign edge cropping, and Planner exit trigger
+    {
+        // A. confidence_threshold JSON serialization and OpenCVDNNEngine propagation
+        adas::config::PerceptionConfig cfg_default;
+        assert(std::abs(cfg_default.confidence_threshold - 0.25f) < 1e-6f);
+
+        nlohmann::json j = {{"confidence_threshold", 0.42f}};
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.confidence_threshold - 0.42f) < 1e-5f);
+
+        nlohmann::json j_out = cfg;
+        assert(j_out.contains("confidence_threshold"));
+        assert(std::abs(j_out["confidence_threshold"].get<float>() - 0.42f) < 1e-5f);
+
+        adas::yolo::OpenCVDNNEngine engine_test("models/yolov8n.onnx", cfg.confidence_threshold, 0.45f);
+        assert(std::abs(engine_test.getConfidenceThreshold() - 0.42f) < 1e-5f);
+
+        // B. RoadObject stop sign with top-edge cropping (h_pixels clipped to 40, w_pixels intact at 80)
+        adas::core::DetectedObject cropped_sign;
+        cropped_sign.label = "stop sign";
+        cropped_sign.bounding_box = cv::Rect2f(280.0f, 0.0f, 80.0f, 40.0f);
+        cropped_sign.confidence = 0.85f;
+        // With fx=400, fy=400, real_height=0.07:
+        // From clipped height alone: 400*0.07/40 = 0.70m; from unclipped width: 400*0.07/80 = 0.35m.
+        adas::perception::RoadObject ro(cropped_sign, 0.07, 400.0, 400.0, 320.0, 240.0);
+        auto tracked = ro.process();
+        assert(std::abs(tracked.position.x - 0.35) < 1e-4);
+
+        // C. Planner stop sign exits frame while approaching (< stop_sign_buffer + 0.8) -> triggers STOPPED
+        adas::config::PerceptionConfig stop_cfg;
+        stop_cfg.num_poses = 5;
+        stop_cfg.path_step_size = 0.1;
+        stop_cfg.cruise_velocity = 20.0;
+        stop_cfg.enable_stop_signs = true;
+        stop_cfg.stop_sign_distance = 2.0;
+        stop_cfg.stop_sign_buffer = 0.3;
+        stop_cfg.stop_sign_hold_time_s = 0.2;
+        stop_cfg.stop_sign_min_velocity = 15.0;
+
+        adas::planning::Planner planner(stop_cfg);
+        adas::core::WorldModel wm;
+        adas::core::TrackedObject sign;
+        sign.label = "stop sign";
+        sign.position.x = 0.65; // Approaching, not yet <= 0.35m
+        wm.obstacles.push_back(sign);
+
+        auto t_approach = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_approach.points[0].target_velocity >= 15.0);
+        assert(t_approach.points[0].target_velocity < 20.0);
+
+        // Sign leaves top/side edge of frame before position.x reached 0.35m
+        wm.obstacles.clear();
+        // Frames 1-2: holds deceleration instead of spiking back to 20.0
+        auto t_miss1 = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_miss1.points[0].target_velocity < 20.0);
+        auto t_miss2 = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        // Frame 3: confirms sign exited FOV -> transitions to STOPPED (0.0 velocity)
+        auto t_miss3 = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(t_miss3.points[0].target_velocity == 0.0);
+
+        // Hold time elapses -> returns to CRUISING (since sign is already out of frame)
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        auto t_resume = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_resume.points[0].target_velocity == 20.0);
+
+        std::cout << "[Test] confidence_threshold, stop-sign edge cropping, and exit trigger passed." << std::endl;
+    }
+
+    // 20. Test stop_sign_cooldown_s preventing double-stopping at the same stop sign
+    {
+        adas::config::PerceptionConfig cfg_default;
+        assert(std::abs(cfg_default.stop_sign_cooldown_s - 5.0) < 1e-6);
+
+        nlohmann::json j = {{"stop_sign_cooldown_s", 0.25}};
+        adas::config::PerceptionConfig cfg;
+        adas::config::from_json(j, cfg);
+        assert(std::abs(cfg.stop_sign_cooldown_s - 0.25) < 1e-6);
+
+        nlohmann::json j_out = cfg;
+        assert(j_out.contains("stop_sign_cooldown_s"));
+        assert(std::abs(j_out["stop_sign_cooldown_s"].get<double>() - 0.25) < 1e-6);
+
+        cfg.num_poses = 5;
+        cfg.path_step_size = 0.1;
+        cfg.cruise_velocity = 20.0;
+        cfg.enable_stop_signs = true;
+        cfg.stop_sign_distance = 2.0;
+        cfg.stop_sign_buffer = 0.3;
+        cfg.stop_sign_hold_time_s = 0.1;
+        cfg.stop_sign_min_velocity = 15.0;
+
+        adas::planning::Planner planner(cfg);
+        adas::core::WorldModel wm;
+        adas::core::TrackedObject sign;
+        sign.label = "stop sign";
+        sign.position.x = 0.32;
+        wm.obstacles.push_back(sign);
+
+        // Triggers STOPPED
+        auto t_stop = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(t_stop.points[0].target_velocity == 0.0);
+
+        // Hold expires -> PROCEEDING
+        std::this_thread::sleep_for(std::chrono::milliseconds(150));
+        auto t_proceed = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::PROCEEDING);
+        assert(t_proceed.points[0].target_velocity == 20.0);
+
+        // Simulate 1-frame YOLO flicker dropping the sign -> transitions to CRUISING
+        wm.obstacles.clear();
+        planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+
+        // Re-detect the same stop sign during cooldown -> MUST NOT stop or slow down again
+        wm.obstacles.push_back(sign);
+        auto t_cooldown = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::CRUISING);
+        assert(t_cooldown.points[0].target_velocity == 20.0);
+
+        // Wait past cooldown -> new stop sign triggers STOPPED again
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        auto t_after = planner.plan_trajectory(wm);
+        assert(planner.get_stop_sign_state() == adas::planning::StopSignState::STOPPED);
+        assert(t_after.points[0].target_velocity == 0.0);
+
+        std::cout << "[Test] stop_sign_cooldown_s double-stop prevention passed." << std::endl;
+    }
+
+    // 21. Test Orchestrator::apply_manual_key keyboard manual controls
+    {
+        double vel = 0.0;
+        double steer = 0.0;
+        bool brake = false;
+        const double max_steer = 0.5235987755982988;
+
+        // Speed increase ('w') & decrease ('s') clamped to [0, 100]
+        assert(adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 5.0) < 1e-6 && !brake);
+        assert(adas::core::Orchestrator::apply_manual_key('W', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 10.0) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 5.0) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(adas::core::Orchestrator::apply_manual_key('s', vel, steer, brake, max_steer));
+        assert(std::abs(vel - 0.0) < 1e-6);
+
+        // Steering left ('a'), right ('d'), clamping, and center ('c')
+        assert(adas::core::Orchestrator::apply_manual_key('a', vel, steer, brake, max_steer));
+        assert(steer < 0.0);
+        assert(adas::core::Orchestrator::apply_manual_key('d', vel, steer, brake, max_steer));
+        assert(std::abs(steer) < 1e-6);
+        for (int i = 0; i < 10; ++i) {
+            adas::core::Orchestrator::apply_manual_key('d', vel, steer, brake, max_steer);
+        }
+        assert(std::abs(steer - max_steer) < 1e-6);
+        assert(adas::core::Orchestrator::apply_manual_key('c', vel, steer, brake, max_steer));
+        assert(std::abs(steer) < 1e-6);
+
+        // Emergency stop (' ' / 'x')
+        adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer);
+        assert(vel > 0.0);
+        assert(adas::core::Orchestrator::apply_manual_key(' ', vel, steer, brake, max_steer));
+        assert(vel == 0.0 && brake == true);
+        assert(adas::core::Orchestrator::apply_manual_key('w', vel, steer, brake, max_steer));
+        assert(vel == 5.0 && brake == false);
+
+        std::cout << "[Test] Orchestrator::apply_manual_key manual controls passed." << std::endl;
     }
 
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;

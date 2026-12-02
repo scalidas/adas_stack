@@ -1,4 +1,5 @@
 #include "core/orchestrator.hpp"
+#include <algorithm>
 #include <chrono>
 #include <iostream>
 #include "config/config.hpp"
@@ -41,7 +42,71 @@ void adas::core::Orchestrator::broadcast_world_model(
     }
 }
 
-int adas::core::Orchestrator::run() {
+adas::core::VehicleControlCommand adas::core::Orchestrator::stop_vehicle() {
+    adas::core::VehicleControlCommand stop_cmd;
+    stop_cmd.timestamp_us = adas::core::get_current_timestamp_us();
+    stop_cmd.target_steering_angle = 0.0;
+    stop_cmd.target_velocity = 0.0;
+    stop_cmd.target_acceleration = 0.0;
+    stop_cmd.emergency_brake = true;
+
+#ifdef ADAS_ENABLE_MCU_LINK
+    bool result = mcu_link.send(stop_cmd);
+    (void)result;
+#endif
+    return stop_cmd;
+}
+
+bool adas::core::Orchestrator::apply_manual_key(int key, double& velocity,
+                                                double& steering_angle,
+                                                bool& emergency_brake,
+                                                double max_steering_angle) {
+    if (key < 0) {
+        return false;
+    }
+    const int ch = key & 0xFF;
+    constexpr double SPEED_STEP = 5.0;
+    constexpr double STEER_STEP_RAD = 5.0 * 3.14159265358979323846 / 180.0;
+    const double max_steer =
+        (max_steering_angle > 0.0) ? max_steering_angle : 0.5235987755982988;
+
+    switch (ch) {
+        case 'w':
+        case 'W':
+            velocity = std::clamp(velocity + SPEED_STEP, 0.0, 100.0);
+            emergency_brake = false;
+            return true;
+        case 's':
+        case 'S':
+            velocity = std::clamp(velocity - SPEED_STEP, 0.0, 100.0);
+            emergency_brake = false;
+            return true;
+        case 'a':
+        case 'A':
+            steering_angle =
+                std::clamp(steering_angle - STEER_STEP_RAD, -max_steer, max_steer);
+            return true;
+        case 'd':
+        case 'D':
+            steering_angle =
+                std::clamp(steering_angle + STEER_STEP_RAD, -max_steer, max_steer);
+            return true;
+        case 'c':
+        case 'C':
+            steering_angle = 0.0;
+            return true;
+        case ' ':
+        case 'x':
+        case 'X':
+            velocity = 0.0;
+            emergency_brake = true;
+            return true;
+        default:
+            return false;
+    }
+}
+
+int adas::core::Orchestrator::run(bool manual_mode) {
     //Spin up webserver
     if (enable_webserver && !is_webserver_running()) {
         start_webserver();
@@ -56,14 +121,26 @@ int adas::core::Orchestrator::run() {
         return -1;
     }
 
-    const std::string window_name = "ADAS Perception Engine Live Demo";
+    const std::string window_name =
+        manual_mode ? "ADAS Manual Mode" : "ADAS Perception Engine Live Demo";
     cv::namedWindow(window_name, cv::WINDOW_AUTOSIZE);
 
     cv::Mat raw_frame;
+    cv::Mat paused_frame;
     cv::Mat inv_ipm = perception_engine.get_ipm().inv();
 
-    std::cout << "[Orchestrator] Live demo running. Press 'r' to pause, or 'q' or 'ESC' to exit."
-              << std::endl;
+    double manual_velocity = 0.0;
+    double manual_steering = 0.0;
+    bool manual_brake = false;
+
+    if (manual_mode) {
+        std::cout
+            << "[Orchestrator] Manual mode running. Controls: W/S=Speed (+/-5), A/D=Steer (+/-5 deg), C=Center, Space/X=Stop, R=Pause/Resume, Q/ESC=Exit."
+            << std::endl;
+    } else {
+        std::cout << "[Orchestrator] Live demo running. Press 'r' to pause/resume, or 'q' or 'ESC' to exit."
+                  << std::endl;
+    }
 
     //Keep track of the effective rate/frequency.
     auto last_time = std::chrono::steady_clock::now();
@@ -71,13 +148,29 @@ int adas::core::Orchestrator::run() {
     
     while (true) {
         if (state == STOPPED) {
-            //Wait for user to restart
-            int key = cv::waitKey(0);
-            if (key == 'r') {
-                std::cout << "[Orchestrator] Entering CRUISE state";
-                state = CRUISE;
-                continue;
+            stop_vehicle();
+            if (cap.isOpened()) {
+                cap.grab();
             }
+            if (!paused_frame.empty()) {
+                cv::imshow(window_name, paused_frame);
+            }
+
+            // Wait briefly for user to resume or exit without stalling stale frames
+            int key = cv::waitKey(30);
+            int ch = (key >= 0) ? (key & 0xFF) : -1;
+            if (ch == 'r' || ch == 'R') {
+                std::cout << "[Orchestrator] Entering CRUISE state" << std::endl;
+                state = CRUISE;
+                last_time = std::chrono::steady_clock::now();
+                num_iterations = 0;
+            } else if (ch == 27 || ch == 'q' || ch == 'Q') {
+                stop_vehicle();
+                std::cout << "[adas::core::Orchestrator] Live demo stopped by user."
+                          << std::endl;
+                break;
+            }
+            continue;
         }
 
         cap >> raw_frame;
@@ -102,10 +195,18 @@ int adas::core::Orchestrator::run() {
         // Plan trajectory through Planner
         world_model.trajectory = planner.plan_trajectory(world_model);
 
-        // Compute vehicle control command using Stanley controller
-        adas::core::VehicleControlCommand control_cmd =
-            controller.compute_control_command(world_model.trajectory,
-                                               world_model.ego_state);
+        // Compute vehicle control command (either keyboard manual or Stanley controller)
+        adas::core::VehicleControlCommand control_cmd;
+        if (manual_mode) {
+            control_cmd.timestamp_us = adas::core::get_current_timestamp_us();
+            control_cmd.target_steering_angle = manual_steering;
+            control_cmd.target_velocity = manual_velocity;
+            control_cmd.target_acceleration = 0.0;
+            control_cmd.emergency_brake = manual_brake;
+        } else {
+            control_cmd = controller.compute_control_command(
+                world_model.trajectory, world_model.ego_state);
+        }
         world_model.control_command = control_cmd;
 
         //TODO: Move blocking webserver broadcast out of control loop
@@ -279,23 +380,35 @@ int adas::core::Orchestrator::run() {
                 cv::format(" | WS: Port %u (%zu clients)", streamer->get_port(),
                            streamer->get_active_client_count());
         }
-        std::string hud_info =
-            cv::format("Seq: %u | %s | Obstacles: %zu%s | 'q'/ESC to exit",
-                       world_model.frame_seq, hud_lane.c_str(),
-                       world_model.obstacles.size(), ws_hud.c_str());
+        std::string hud_info = cv::format(
+            "%sSeq: %u | %s | Obstacles: %zu%s | %s",
+            manual_mode ? "[MANUAL] " : "", world_model.frame_seq,
+            hud_lane.c_str(), world_model.obstacles.size(), ws_hud.c_str(),
+            manual_mode ? "W/S:Spd A/D:Steer Space:Stop" : "'q'/ESC to exit");
         cv::putText(display_frame, hud_info, cv::Point(10, 20),
                     cv::FONT_HERSHEY_SIMPLEX, 0.50, cv::Scalar(0, 255, 255), 1,
                     cv::LINE_AA);
 
-        // Bottom HUD bar (Stanley Controller)
+        // Bottom HUD bar (Manual or Stanley Controller)
         cv::rectangle(display_frame, cv::Point(0, display_frame.rows - 28),
                       cv::Point(display_frame.cols, display_frame.rows),
                       cv::Scalar(25, 25, 25), cv::FILLED);
-        std::string hud_ctrl = cv::format(
-            "Stanley: Steer=%.2f deg (%.3f rad) | Target V=%.2f m/s | Brake=%s",
-            control_cmd.target_steering_angle * 180.0 / 3.14159265358979323846,
-            control_cmd.target_steering_angle, control_cmd.target_velocity,
-            control_cmd.emergency_brake ? "YES" : "NO");
+        std::string hud_ctrl =
+            manual_mode
+                ? cv::format(
+                      "Manual: Steer=%.2f deg (%.3f rad) | Effort=%.1f | Brake=%s",
+                      control_cmd.target_steering_angle * 180.0 /
+                          3.14159265358979323846,
+                      control_cmd.target_steering_angle,
+                      control_cmd.target_velocity,
+                      control_cmd.emergency_brake ? "YES" : "NO")
+                : cv::format(
+                      "Stanley: Steer=%.2f deg (%.3f rad) | Target V=%.2f m/s | Brake=%s",
+                      control_cmd.target_steering_angle * 180.0 /
+                          3.14159265358979323846,
+                      control_cmd.target_steering_angle,
+                      control_cmd.target_velocity,
+                      control_cmd.emergency_brake ? "YES" : "NO");
         cv::putText(display_frame, hud_ctrl,
                     cv::Point(10, display_frame.rows - 8),
                     cv::FONT_HERSHEY_SIMPLEX, 0.50, cv::Scalar(0, 255, 100), 1,
@@ -304,16 +417,58 @@ int adas::core::Orchestrator::run() {
         cv::imshow(window_name, display_frame);
 
         int key = cv::waitKey(1);
+        int ch = (key >= 0) ? (key & 0xFF) : -1;
 
-        if (key == 'r') {
-            std::cout << "[Orchestrator] Stopping. Entering STOP state";
+        if (ch == 'r' || ch == 'R') {
+            auto key_press_time = std::chrono::steady_clock::now();
+            state = STOPPED;
+            if (manual_mode) {
+                manual_velocity = 0.0;
+                manual_brake = true;
+            }
+            auto stop_cmd = stop_vehicle();
+            auto stop_cmd_time = std::chrono::steady_clock::now();
+            double stop_latency_ms =
+                std::chrono::duration<double, std::milli>(stop_cmd_time -
+                                                          key_press_time)
+                    .count();
+            std::cout
+                << "[Orchestrator] Stopping. Entering STOP state (MCU stop latency: "
+                << stop_latency_ms << " ms)" << std::endl;
+
+            if (is_webserver_running()) {
+                world_model.control_command = stop_cmd;
+                broadcast_world_model(world_model);
+            }
+            paused_frame = display_frame.clone();
+            cv::rectangle(paused_frame, cv::Point(0, 28),
+                          cv::Point(paused_frame.cols, 58),
+                          cv::Scalar(0, 0, 180), cv::FILLED);
+            cv::putText(paused_frame,
+                        "PAUSED (STOPPED) - Press 'r' to resume, 'q'/ESC to exit",
+                        cv::Point(10, 48), cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                        cv::Scalar(255, 255, 255), 1, cv::LINE_AA);
+            cv::imshow(window_name, paused_frame);
             continue;
         }
 
-        if (key == 27 || key == 'q' || key == 'Q') {
-            std::cout << "[adas::core::Orchestrator] Live demo stopped by user."
-                      << std::endl;
+        if (ch == 27 || ch == 'q' || ch == 'Q') {
+            auto key_press_time = std::chrono::steady_clock::now();
+            stop_vehicle();
+            auto stop_cmd_time = std::chrono::steady_clock::now();
+            double stop_latency_ms =
+                std::chrono::duration<double, std::milli>(stop_cmd_time -
+                                                          key_press_time)
+                    .count();
+            std::cout
+                << "[adas::core::Orchestrator] Live demo stopped by user. (MCU stop latency: "
+                << stop_latency_ms << " ms)" << std::endl;
             break;
+        }
+
+        if (manual_mode && ch >= 0) {
+            apply_manual_key(ch, manual_velocity, manual_steering, manual_brake,
+                             config.max_steering_angle);
         }
     }
 

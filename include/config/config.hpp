@@ -17,6 +17,7 @@ struct PerceptionConfig {
   int min_inlier_count{2000};
   int white_pixel_threshold{180};
   double ransac_downscale{1.0};
+  double ransac_max_curvature{0.0025};
   double default_lane_width_m{0.20};
   int max_lost_lane_frames{5};
   
@@ -30,6 +31,7 @@ struct PerceptionConfig {
   // Deep Learning / YOLO fields (optional unless running DL demo)
   std::string model_path{"models/yolov8n.onnx"};
   std::string engine_type{"opencv"};
+  float confidence_threshold{0.25f};
   int webcam_id{0};
   std::vector<int> target_class_ids{0, 2, 3, 5, 7};
   std::map<int, double> class_real_heights;
@@ -67,6 +69,8 @@ struct PerceptionConfig {
   double stop_sign_distance{2.0};
   double stop_sign_buffer{0.3};
   double stop_sign_hold_time_s{1.0};
+  double stop_sign_min_velocity{15.0};
+  double stop_sign_cooldown_s{5.0};
 
   //Debug Print flags
   bool enable_main_frequency_prints{false};
@@ -82,6 +86,7 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"min_inlier_count", c.min_inlier_count},
                      {"white_pixel_threshold", c.white_pixel_threshold},
                      {"ransac_downscale", c.ransac_downscale},
+                     {"ransac_max_curvature", c.ransac_max_curvature},
                      {"default_lane_width_m", c.default_lane_width_m},
                      {"max_lost_lane_frames", c.max_lost_lane_frames},
                      {"object_label", c.object_label},
@@ -92,6 +97,7 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"object_real_height", c.object_real_height},
                      {"model_path", c.model_path},
                      {"engine_type", c.engine_type},
+                     {"confidence_threshold", c.confidence_threshold},
                      {"webcam_id", c.webcam_id},
                      {"target_class_ids", c.target_class_ids},
                      {"enable_webserver", c.enable_webserver},
@@ -115,6 +121,8 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"stop_sign_distance", c.stop_sign_distance},
                      {"stop_sign_buffer", c.stop_sign_buffer},
                      {"stop_sign_hold_time_s", c.stop_sign_hold_time_s},
+                     {"stop_sign_min_velocity", c.stop_sign_min_velocity},
+                     {"stop_sign_cooldown_s", c.stop_sign_cooldown_s},
                      {"enable_main_frequency_prints", c.enable_main_frequency_prints}};
 
   if (!c.class_real_heights.empty()) {
@@ -139,6 +147,9 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   if (j.contains("ransac_downscale") && j["ransac_downscale"].is_number()) {
     c.ransac_downscale = j["ransac_downscale"].get<double>();
   }
+  if (j.contains("ransac_max_curvature") && j["ransac_max_curvature"].is_number()) {
+    c.ransac_max_curvature = j["ransac_max_curvature"].get<double>();
+  }
   if (j.contains("default_lane_width_m") && j["default_lane_width_m"].is_number()) {
     c.default_lane_width_m = j["default_lane_width_m"].get<double>();
   } else if (j.contains("lane_width") && j["lane_width"].is_number()) {
@@ -155,6 +166,11 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   c.object_real_height = j.value("object_real_height", c.object_real_height);
   c.model_path = j.value("model_path", c.model_path);
   c.engine_type = j.value("engine_type", c.engine_type);
+  if (j.contains("confidence_threshold") && j["confidence_threshold"].is_number()) {
+    c.confidence_threshold = j["confidence_threshold"].get<float>();
+  } else if (j.contains("conf_threshold") && j["conf_threshold"].is_number()) {
+    c.confidence_threshold = j["conf_threshold"].get<float>();
+  }
   c.webcam_id = j.value("webcam_id", c.webcam_id);
   c.num_poses = j.value("num_poses", c.num_poses);
   c.path_step_size = j.value("path_step_size", c.path_step_size);
@@ -163,7 +179,11 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
     c.lookahead_distance = j["lookahead_distance"].get<double>();
   }
 
-  c.stanley_k = j.value("max_steering_angle", c.stanley_k);
+  if (j.contains("stanley_k") && j["stanley_k"].is_number()) {
+    c.stanley_k = j["stanley_k"].get<double>();
+  } else if (j.contains("stanley_constant") && j["stanley_constant"].is_number()) {
+    c.stanley_k = j["stanley_constant"].get<double>();
+  }
 
   c.max_steering_angle = j.value("max_steering_angle", c.max_steering_angle);
   c.softening_constant = j.value("softening_constant", c.softening_constant);
@@ -241,6 +261,12 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   }
   if (j.contains("stop_sign_hold_time_s")) {
     c.stop_sign_hold_time_s = j["stop_sign_hold_time_s"].get<double>();
+  }
+  if (j.contains("stop_sign_min_velocity") && j["stop_sign_min_velocity"].is_number()) {
+    c.stop_sign_min_velocity = j["stop_sign_min_velocity"].get<double>();
+  }
+  if (j.contains("stop_sign_cooldown_s") && j["stop_sign_cooldown_s"].is_number()) {
+    c.stop_sign_cooldown_s = j["stop_sign_cooldown_s"].get<double>();
   }
 
   c.enable_main_frequency_prints = j.value(
