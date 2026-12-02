@@ -10,7 +10,7 @@
     "max_lost_lane_frames": 500,
     "model_path": "models/yolov8n.onnx",
     "engine_type": "tensorrt",
-    "confidence_threshold": 0.25,
+    "confidence_threshold": 0.75,
     "webcam_id": 0,
     "target_class_ids": [
         11
