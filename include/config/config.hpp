@@ -54,6 +54,12 @@ struct PerceptionConfig {
   double cruise_velocity{1.0};
   double lookahead_distance{0.0};
 
+  // Lane change & dashed boundary detection fields
+  double lane_change_duration_s{2.0};
+  double lane_change_distance_m{0.8};
+  int dashed_min_gap_px{12};
+  double dashed_max_duty_cycle{0.85};
+
   // Controller fields
   double stanley_k{1.0};
   double max_steering_angle{0.5235987755982988};
@@ -110,6 +116,10 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"path_step_size", c.path_step_size},
                      {"cruise_velocity", c.cruise_velocity},
                      {"lookahead_distance", c.lookahead_distance},
+                     {"lane_change_duration_s", c.lane_change_duration_s},
+                     {"lane_change_distance_m", c.lane_change_distance_m},
+                     {"dashed_min_gap_px", c.dashed_min_gap_px},
+                     {"dashed_max_duty_cycle", c.dashed_max_duty_cycle},
                      {"stanley_k", c.stanley_k},
                      {"stanley_constant", c.stanley_k},
                      {"max_steering_angle", c.max_steering_angle},
@@ -177,6 +187,18 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   c.cruise_velocity = j.value("cruise_velocity", c.cruise_velocity);
   if (j.contains("lookahead_distance") && j["lookahead_distance"].is_number()) {
     c.lookahead_distance = j["lookahead_distance"].get<double>();
+  }
+  if (j.contains("lane_change_duration_s") && j["lane_change_duration_s"].is_number()) {
+    c.lane_change_duration_s = j["lane_change_duration_s"].get<double>();
+  }
+  if (j.contains("lane_change_distance_m") && j["lane_change_distance_m"].is_number()) {
+    c.lane_change_distance_m = j["lane_change_distance_m"].get<double>();
+  }
+  if (j.contains("dashed_min_gap_px") && j["dashed_min_gap_px"].is_number_integer()) {
+    c.dashed_min_gap_px = j["dashed_min_gap_px"].get<int>();
+  }
+  if (j.contains("dashed_max_duty_cycle") && j["dashed_max_duty_cycle"].is_number()) {
+    c.dashed_max_duty_cycle = j["dashed_max_duty_cycle"].get<double>();
   }
 
   if (j.contains("stanley_k") && j["stanley_k"].is_number()) {

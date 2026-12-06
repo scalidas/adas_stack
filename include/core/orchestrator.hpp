@@ -25,13 +25,15 @@ class Orchestrator {
     planning::Planner planner;
     controller::StanleyController controller;
 
-    #ifdef ADAS_ENABLE_MCU_LINK
+#ifdef ADAS_ENABLE_MCU_LINK
     mcu_link::McuLink mcu_link;
-    #endif
+#endif
     mutable std::mutex mcu_mutex_;
 
     State state;
     std::atomic<bool> remote_force_stop_{false};
+    std::atomic<adas::core::LaneChangeDirection> pending_lane_change_{
+        adas::core::LaneChangeDirection::NONE};
 
     // Camera
     int webcam_id;
@@ -43,20 +45,34 @@ class Orchestrator {
     bool enable_main_frequency_prints;
 
    public:
-
     bool start_webserver();
     void stop_webserver();
     bool is_webserver_running() const;
     void broadcast_world_model(const adas::core::WorldModel& world_model);
-    streaming::WebSocketStreamer* get_streamer() const { return streamer.get(); }
+    streaming::WebSocketStreamer* get_streamer() const {
+        return streamer.get();
+    }
 
     static adas::core::VehicleControlCommand make_stop_command();
     adas::core::VehicleControlCommand stop_vehicle();
     bool send_control_command(const adas::core::VehicleControlCommand& cmd);
     bool is_force_stop_active() const;
     void on_force_stop(bool engaged);
-    void enforce_force_stop(adas::core::WorldModel& world_model,
-                            adas::core::VehicleControlCommand& control_cmd) const;
+    void enforce_force_stop(
+        adas::core::WorldModel& world_model,
+        adas::core::VehicleControlCommand& control_cmd) const;
+    void on_lane_change_request(adas::core::LaneChangeDirection dir);
+    bool process_pending_lane_change(const adas::core::WorldModel& world_model);
+    adas::core::Trajectory plan_with_lane_change(
+        const adas::core::WorldModel& world_model);
+    const planning::Planner& get_planner() const { return planner; }
+    planning::Planner& get_planner() { return planner; }
+    const perception::PerceptionEngine& get_perception_engine() const {
+        return perception_engine;
+    }
+    perception::PerceptionEngine& get_perception_engine() {
+        return perception_engine;
+    }
     State get_state() const { return state; }
     void set_state(State s) { state = s; }
     bool is_stopped() const { return state == STOPPED; }
@@ -82,12 +98,16 @@ class Orchestrator {
                 // keep config.webcam_id
             }
         }
-        #ifdef ADAS_ENABLE_MCU_LINK
+#ifdef ADAS_ENABLE_MCU_LINK
         mcu_link = mcu_link::McuLink(cfg);
-        #endif
+#endif
         if (streamer) {
             streamer->set_force_stop_callback(
                 [this](bool engaged) { on_force_stop(engaged); });
+            streamer->set_lane_change_callback(
+                [this](adas::core::LaneChangeDirection dir) {
+                    on_lane_change_request(dir);
+                });
         }
         if (enable_webserver) {
             start_webserver();
@@ -97,6 +117,7 @@ class Orchestrator {
     ~Orchestrator() {
         if (streamer) {
             streamer->set_force_stop_callback(nullptr);
+            streamer->set_lane_change_callback(nullptr);
         }
         stop_webserver();
     }

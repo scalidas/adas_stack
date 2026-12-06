@@ -58,11 +58,14 @@ struct TrackedObject {
     float confidence{0.0f};
 };
 
+enum class LaneChangeDirection { NONE, LEFT, RIGHT };
+
 // Represent lanes as quadratics in local frame
 struct PolynomialLaneBoundary {
     double c0{0.0};
     double c1{0.0};
     double c2{0.0};
+    bool is_dashed{false};
 
     // Evaluate value of lane boundary at a given value
     double evaluate(double x) const { return c0 + (c1 * x) + (c2 * x * x); }
@@ -75,9 +78,9 @@ struct Lane {
     PolynomialLaneBoundary centerline;
     double lane_width{0.50};
 
-    // For now, based purely on whether it is a dotted line or not
-    bool can_change_left{true};
-    bool can_change_right{true};
+    // Populated by lane detection: true when that boundary is dashed
+    bool can_change_left{false};
+    bool can_change_right{false};
 };
 
 struct EgoState {

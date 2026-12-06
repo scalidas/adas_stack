@@ -41,6 +41,142 @@ std::optional<adas::core::PolynomialLaneBoundary> fitPolynomialSVD(
 }
 
 /*
+Classify whether a fitted polynomial boundary in a BEV binary mask represents
+a dashed line rather than a solid line. Checks row occupancy along the curve
+inside its active vertical span [first_active_y, last_active_y] so out-of-FOV
+rows and tiny single-row noise do not skew the result.
+*/
+bool classifyBoundaryDashed(const cv::Mat& binary,
+                            const adas::core::PolynomialLaneBoundary& lane,
+                            float inlier_threshold_px,
+                            int min_gap_px,
+                            double max_solid_duty_cycle) {
+    if (binary.empty() || binary.rows < 30) {
+        return false;
+    }
+
+    const int rows = binary.rows;
+    const int cols = binary.cols;
+    const int base_half_band =
+        std::clamp(static_cast<int>(std::round(0.4 * inlier_threshold_px)), 8, 25);
+    const int eff_min_gap = std::max(4, min_gap_px);
+
+    std::vector<uint8_t> has_white(rows, 0);
+    std::vector<uint8_t> in_bounds(rows, 0);
+
+    for (int y = 0; y < rows; ++y) {
+        const double yc = static_cast<double>(y);
+        const double xc = lane.evaluate(yc);
+        if (xc < 0.0 || xc >= static_cast<double>(cols)) {
+            continue;
+        }
+        in_bounds[y] = 1;
+
+        const double slope = std::abs(lane.c1 + 2.0 * lane.c2 * yc);
+        const double nscale = std::min(2.5, std::sqrt(1.0 + slope * slope));
+        const int half_band = std::clamp(
+            static_cast<int>(std::ceil(base_half_band * nscale)), 8, 45);
+        const int x0 = std::max(0, static_cast<int>(std::floor(xc)) - half_band);
+        const int x1 =
+            std::min(cols - 1, static_cast<int>(std::ceil(xc)) + half_band);
+
+        const uint8_t* row_ptr = binary.ptr<uint8_t>(y);
+        for (int x = x0; x <= x1; ++x) {
+            if (row_ptr[x] > 0) {
+                has_white[y] = 1;
+                break;
+            }
+        }
+    }
+
+    // Bridge tiny <= 3 row thresholding gaps inside a continuous segment
+    constexpr int MAX_SPECK_BRIDGE = 3;
+    int y_idx = 0;
+    while (y_idx < rows) {
+        if (has_white[y_idx] == 0 && in_bounds[y_idx]) {
+            int start = y_idx;
+            while (y_idx < rows && has_white[y_idx] == 0 && in_bounds[y_idx]) {
+                ++y_idx;
+            }
+            const int run_len = y_idx - start;
+            if (start > 0 && y_idx < rows && has_white[start - 1] &&
+                has_white[y_idx] && run_len <= MAX_SPECK_BRIDGE) {
+                for (int k = start; k < y_idx; ++k) {
+                    has_white[k] = 1;
+                }
+            }
+        } else {
+            ++y_idx;
+        }
+    }
+
+    // Determine active vertical span bounded by solid dash runs (>= 5 rows)
+    constexpr int MIN_SEGMENT_ROWS = 5;
+    int first_active_y = -1;
+    int last_active_y = -1;
+    int valid_segments = 0;
+
+    for (int y = 0; y < rows;) {
+        if (has_white[y]) {
+            int seg_start = y;
+            while (y < rows && has_white[y]) {
+                ++y;
+            }
+            if (y - seg_start >= MIN_SEGMENT_ROWS) {
+                if (first_active_y < 0) {
+                    first_active_y = seg_start;
+                }
+                last_active_y = y - 1;
+                ++valid_segments;
+            }
+        } else {
+            ++y;
+        }
+    }
+
+    if (valid_segments < 2 || first_active_y < 0 ||
+        (last_active_y - first_active_y + 1) < 30) {
+        return false;
+    }
+
+    int in_bound_rows = 0;
+    int white_rows = 0;
+    int gap_count = 0;
+    int cur_gap = 0;
+
+    for (int y = first_active_y; y <= last_active_y; ++y) {
+        if (!in_bounds[y]) {
+            if (cur_gap >= eff_min_gap) {
+                ++gap_count;
+            }
+            cur_gap = 0;
+            continue;
+        }
+        ++in_bound_rows;
+        if (has_white[y]) {
+            ++white_rows;
+            if (cur_gap >= eff_min_gap) {
+                ++gap_count;
+            }
+            cur_gap = 0;
+        } else {
+            ++cur_gap;
+        }
+    }
+    if (cur_gap >= eff_min_gap) {
+        ++gap_count;
+    }
+
+    if (in_bound_rows < 30) {
+        return false;
+    }
+
+    const double duty_cycle =
+        static_cast<double>(white_rows) / static_cast<double>(in_bound_rows);
+    return gap_count >= 1 && duty_cycle <= max_solid_duty_cycle;
+}
+
+/*
 RANSAC based polynomial fitting for lane lines
 */
 std::vector<adas::core::PolynomialLaneBoundary> fitLaneRANSAC(
@@ -307,6 +443,11 @@ std::vector<adas::core::PolynomialLaneBoundary> detect_lanes(
         fitLaneRANSAC(input_points, config.ransac_iterations,
                       config.ransac_inlier_threshold, effective_min_inliers,
                       config.ransac_max_curvature);
+    for (auto& lane : lanes) {
+        lane.is_dashed = classifyBoundaryDashed(
+            binary, lane, config.ransac_inlier_threshold,
+            config.dashed_min_gap_px, config.dashed_max_duty_cycle);
+    }
     if (!lanes.empty()) {
         detected_boundaries.insert(detected_boundaries.end(), lanes.begin(),
                                    lanes.end());

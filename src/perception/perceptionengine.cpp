@@ -292,12 +292,14 @@ std::optional<adas::core::Lane> PerceptionEngine::process_lanes(
             left = detected;
             right = detected;
             right.c0 += horiz_shift;
+            right.is_dashed = false;
             centerline = detected;
             centerline.c0 += 0.5 * horiz_shift;
         } else {
             right = detected;
             left = detected;
             left.c0 -= horiz_shift;
+            left.is_dashed = false;
             centerline = detected;
             centerline.c0 -= 0.5 * horiz_shift;
         }
@@ -322,6 +324,8 @@ std::optional<adas::core::Lane> PerceptionEngine::process_lanes(
     lane.centerline = centerline;
     lane.lane_width = (measured_width > 0.0 ? measured_width : last_known_lane_width_px) *
                       METERS_PER_BEV_PIXEL;
+    lane.can_change_left = left.is_dashed;
+    lane.can_change_right = right.is_dashed;
 
     last_valid_lane = lane;
     lost_lane_frame_count = 0;

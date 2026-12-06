@@ -1059,6 +1059,210 @@ int main() {
         std::cout << "[Test] Remote Force Stop WebSocket & Orchestrator passed." << std::endl;
     }
 
+    // =========================================================================
+    // Test 23: Dashed vs Solid boundary detection & PerceptionEngine population
+    // =========================================================================
+    {
+        std::cout << "\n--- Test 23: Dashed vs Solid Lane Boundary Detection ---" << std::endl;
+
+        adas::config::PerceptionConfig cfg;
+        cfg.white_pixel_threshold = 200;
+        cfg.ransac_iterations = 80;
+        cfg.ransac_inlier_threshold = 15.0f;
+        cfg.min_inlier_count = 150;
+        cfg.ransac_downscale = 1.0;
+        cfg.default_lane_width_m = 0.20;
+        cfg.dashed_min_gap_px = 12;
+        cfg.dashed_max_duty_cycle = 0.85;
+
+        // Left boundary (x = 200): DASHED (35 px dash, 30 px gap)
+        // Right boundary (x = 440): SOLID (continuous y = 80..440)
+        cv::Mat bev = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 80; y < 440; y += 65) {
+            int y_end = std::min(y + 35, 440);
+            cv::line(bev, cv::Point(200, y), cv::Point(200, y_end),
+                     cv::Scalar(255, 255, 255), 6);
+        }
+        cv::line(bev, cv::Point(440, 80), cv::Point(440, 440),
+                 cv::Scalar(255, 255, 255), 6);
+
+        auto boundaries = adas::perception::detect_lanes(bev, cfg);
+        assert(boundaries.size() == 2);
+        const auto& left_b = (boundaries[0].evaluate(300.0) < boundaries[1].evaluate(300.0))
+                                 ? boundaries[0]
+                                 : boundaries[1];
+        const auto& right_b = (boundaries[0].evaluate(300.0) < boundaries[1].evaluate(300.0))
+                                  ? boundaries[1]
+                                  : boundaries[0];
+        assert(left_b.is_dashed == true);
+        assert(right_b.is_dashed == false);
+
+        nlohmann::json b_json;
+        adas::core::to_json(b_json, left_b);
+        assert(b_json.contains("is_dashed") && b_json["is_dashed"] == true);
+
+        adas::perception::PerceptionEngine engine(cfg);
+        engine.set_ipm(cv::Mat::eye(3, 3, CV_32F));
+        auto lane_opt = engine.process_lanes(bev);
+        assert(lane_opt.has_value());
+        assert(lane_opt->can_change_left == true);
+        assert(lane_opt->can_change_right == false);
+
+        // Single-boundary view where ONLY the dashed left line is visible
+        cv::Mat bev_single_dashed = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 80; y < 440; y += 65) {
+            int y_end = std::min(y + 35, 440);
+            cv::line(bev_single_dashed, cv::Point(200, y), cv::Point(200, y_end),
+                     cv::Scalar(255, 255, 255), 6);
+        }
+        engine.reset_lane_tracker();
+        auto single_lane = engine.process_lanes(bev_single_dashed);
+        assert(single_lane.has_value());
+        assert(single_lane->can_change_left == true);
+        assert(single_lane->can_change_right == false);
+
+        std::cout << "[Test] Dashed vs Solid lane boundary detection passed." << std::endl;
+    }
+
+    // =========================================================================
+    // Test 24: WebSocket lane_change protocol, Orchestrator gating & reset
+    // =========================================================================
+    {
+        std::cout << "\n--- Test 24: WebSocket Lane Change & Orchestrator Gating ---" << std::endl;
+
+        adas::streaming::WebSocketStreamer ws;
+        int lc_count = 0;
+        adas::core::LaneChangeDirection last_dir =
+            adas::core::LaneChangeDirection::NONE;
+        ws.set_lane_change_callback([&](adas::core::LaneChangeDirection dir) {
+            ++lc_count;
+            last_dir = dir;
+        });
+
+        ws.handle_incoming_payload(R"({"type":"lane_change","direction":"forward"})");
+        ws.handle_incoming_payload(R"({"type":"lane_change","direction":123})");
+        assert(lc_count == 0);
+
+        ws.handle_incoming_payload(
+            R"({"type":"lane_change","direction":"left","timestamp_us":1733527698123456})");
+        assert(lc_count == 1);
+        assert(last_dir == adas::core::LaneChangeDirection::LEFT);
+
+        ws.handle_incoming_payload(
+            R"({"type":"lane_change","direction":"right","timestamp_us":1733527698123456})");
+        assert(lc_count == 2);
+        assert(last_dir == adas::core::LaneChangeDirection::RIGHT);
+
+        // Orchestrator gating + post-switch lane tracker reset
+        adas::config::PerceptionConfig orch_cfg;
+        orch_cfg.enable_webserver = false;
+        orch_cfg.model_path = "";
+        orch_cfg.white_pixel_threshold = 200;
+        orch_cfg.ransac_iterations = 80;
+        orch_cfg.ransac_inlier_threshold = 15.0f;
+        orch_cfg.min_inlier_count = 150;
+        orch_cfg.default_lane_width_m = 0.27;
+        orch_cfg.num_poses = 10;
+        orch_cfg.path_step_size = 0.1;
+        orch_cfg.cruise_velocity = 20.0;
+        orch_cfg.lane_change_duration_s = 0.20;
+        orch_cfg.lane_change_distance_m = 0.80;
+
+        adas::core::Orchestrator orch(orch_cfg);
+        orch.get_perception_engine().set_ipm(cv::Mat::eye(3, 3, CV_32F));
+
+        cv::Mat bev = cv::Mat::zeros(480, 640, CV_8UC3);
+        for (int y = 80; y < 440; y += 65) {
+            cv::line(bev, cv::Point(180, y),
+                     cv::Point(180, std::min(y + 35, 440)),
+                     cv::Scalar(255, 255, 255), 6);
+        }
+        cv::line(bev, cv::Point(500, 80), cv::Point(500, 440),
+                 cv::Scalar(255, 255, 255), 6);
+
+        adas::core::WorldModel wm = orch.get_perception_engine().process_frame(bev);
+        assert(wm.current_lane.lane_id > 0);
+        assert(wm.current_lane.can_change_left == true);
+        assert(wm.current_lane.can_change_right == false);
+        assert(orch.get_perception_engine().get_last_valid_lane().has_value());
+
+        // Right switch is SOLID -> must be ignored
+        orch.get_streamer()->handle_incoming_payload(
+            R"({"type":"lane_change","direction":"right","timestamp_us":1733527698123456})");
+        orch.plan_with_lane_change(wm);
+        assert(!orch.get_planner().is_lane_changing());
+
+        // Left switch is DASHED -> accepted and executes left shift
+        orch.get_streamer()->handle_incoming_payload(
+            R"({"type":"lane_change","direction":"left","timestamp_us":1733527698123456})");
+        auto lc_traj = orch.plan_with_lane_change(wm);
+        assert(orch.get_planner().is_lane_changing());
+        assert(orch.get_planner().get_lane_change_state() ==
+               adas::planning::LaneChangeState::CHANGING_LEFT);
+        assert(lc_traj.points.size() == 10);
+        assert(lc_traj.points.back().y < -0.20); // Shifted left by lane width
+
+        // Wait until switch completes -> planner returns IDLE and resets lane tracker
+        std::this_thread::sleep_for(std::chrono::milliseconds(250));
+        orch.plan_with_lane_change(wm);
+        assert(!orch.get_planner().is_lane_changing());
+        assert(!orch.get_perception_engine().get_last_valid_lane().has_value());
+
+        std::cout << "[Test] WebSocket Lane Change & Orchestrator Gating passed." << std::endl;
+    }
+
+    // =========================================================================
+    // Test 25: Planner right lane change S-curve kinematics & counter-steer
+    // =========================================================================
+    {
+        std::cout << "\n--- Test 25: Planner Right Lane Change S-Curve Kinematics ---" << std::endl;
+
+        adas::config::PerceptionConfig cfg;
+        cfg.num_poses = 10;
+        cfg.path_step_size = 0.1;
+        cfg.cruise_velocity = 20.0;
+        cfg.stanley_k = 2.0;
+        cfg.lane_change_duration_s = 0.24;
+        cfg.lane_change_distance_m = 0.80;
+
+        adas::planning::Planner planner(cfg);
+        adas::controller::StanleyController controller(cfg);
+
+        adas::core::WorldModel wm;
+        wm.current_lane.lane_id = 1;
+        wm.current_lane.lane_width = 0.30;
+        wm.current_lane.can_change_right = true;
+        wm.current_lane.centerline = {.c0 = 320.0, .c1 = 0.0, .c2 = 0.0};
+
+        assert(planner.request_lane_change(adas::core::LaneChangeDirection::RIGHT, 0.30));
+        // Second request while already switching must be rejected
+        assert(!planner.request_lane_change(adas::core::LaneChangeDirection::LEFT, 0.30));
+
+        // Phase 1 (start): steers RIGHT (+delta) and reaches ~+0.30m lateral offset
+        auto t1 = planner.plan_trajectory(wm);
+        assert(std::abs(t1.points.front().x) < 1e-6);
+        assert(std::abs(t1.points.front().y) < 1e-6);
+        assert(std::abs(t1.points.back().y - 0.30) < 1e-3);
+        auto cmd1 = controller.compute_control_command(t1, wm.ego_state);
+        assert(cmd1.target_steering_angle > 0.0);
+
+        // Phase 2 (~70% elapsed): counter-steers LEFT (-delta) to straighten into target lane
+        std::this_thread::sleep_for(std::chrono::milliseconds(170));
+        auto t2 = planner.plan_trajectory(wm);
+        assert(planner.is_lane_changing());
+        auto cmd2 = controller.compute_control_command(t2, wm.ego_state);
+        assert(cmd2.target_steering_angle < 0.0);
+
+        // Completion (> 0.24s)
+        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        auto t3 = planner.plan_trajectory(wm);
+        assert(!planner.is_lane_changing());
+        assert(planner.get_lane_change_state() == adas::planning::LaneChangeState::IDLE);
+        assert(std::abs(t3.points.back().y) < 1e-6); // Back on centerline
+
+        std::cout << "[Test] Planner Right Lane Change S-Curve Kinematics passed." << std::endl;
+    }
+
     std::cout << "[Test] ALL STANLEY CONTROLLER TESTS PASSED SUCCESSFULLY!" << std::endl;
     return 0;
 }

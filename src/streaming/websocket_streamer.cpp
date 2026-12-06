@@ -24,7 +24,10 @@ void to_json(nlohmann::json& j, const TrackedObject& obj) {
 }
 
 void to_json(nlohmann::json& j, const PolynomialLaneBoundary& poly) {
-    j = nlohmann::json{{"c0", poly.c0}, {"c1", poly.c1}, {"c2", poly.c2}};
+    j = nlohmann::json{{"c0", poly.c0},
+                       {"c1", poly.c1},
+                       {"c2", poly.c2},
+                       {"is_dashed", poly.is_dashed}};
 }
 
 void to_json(nlohmann::json& j, const Lane& lane) {
@@ -95,31 +98,32 @@ void from_json(const nlohmann::json& j, VehicleControlCommand& cmd) {
 }
 
 void to_json(nlohmann::json& j, const WorldModel& wm) {
-    j = nlohmann::json{{"timestamp_us", wm.timestamp_us},
-                       {"frame_seq", wm.frame_seq},
-                       {"ego_state", wm.ego_state},
-                       {"current_lane", wm.current_lane},
-                       {"left_neighbor_lane",
-                        wm.left_neighbor_lane.has_value()
-                            ? nlohmann::json(wm.left_neighbor_lane.value())
-                            : nlohmann::json(nullptr)},
-                       {"right_neighbor_lane",
-                        wm.right_neighbor_lane.has_value()
-                            ? nlohmann::json(wm.right_neighbor_lane.value())
-                            : nlohmann::json(nullptr)},
-                       {"obstacles", wm.obstacles},
-                       {"trajectory", wm.trajectory},
-                       {"control_command",
-                        wm.control_command.has_value()
-                            ? nlohmann::json(wm.control_command.value())
-                            : nlohmann::json(nullptr)}};
+    j = nlohmann::json{
+        {"timestamp_us", wm.timestamp_us},
+        {"frame_seq", wm.frame_seq},
+        {"ego_state", wm.ego_state},
+        {"current_lane", wm.current_lane},
+        {"left_neighbor_lane",
+         wm.left_neighbor_lane.has_value()
+             ? nlohmann::json(wm.left_neighbor_lane.value())
+             : nlohmann::json(nullptr)},
+        {"right_neighbor_lane",
+         wm.right_neighbor_lane.has_value()
+             ? nlohmann::json(wm.right_neighbor_lane.value())
+             : nlohmann::json(nullptr)},
+        {"obstacles", wm.obstacles},
+        {"trajectory", wm.trajectory},
+        {"control_command", wm.control_command.has_value()
+                                ? nlohmann::json(wm.control_command.value())
+                                : nlohmann::json(nullptr)}};
 }
 
 }  // namespace adas::core
 
 namespace adas::streaming {
 
-WebSocketStreamer::WebSocketStreamer(const adas::config::PerceptionConfig& config)
+WebSocketStreamer::WebSocketStreamer(
+    const adas::config::PerceptionConfig& config)
     : config_(config),
       port_(config.webserver_port),
       host_(config.webserver_host),
@@ -168,8 +172,8 @@ bool WebSocketStreamer::start() {
     }
 
     if (ec) {
-        std::cerr << "[WebSocketStreamer] Listen failed on " << host_
-                  << ":" << port_ << " - " << ec.message() << std::endl;
+        std::cerr << "[WebSocketStreamer] Listen failed on " << host_ << ":"
+                  << port_ << " - " << ec.message() << std::endl;
         return false;
     }
 
@@ -299,7 +303,8 @@ void WebSocketStreamer::handle_incoming_payload(const std::string& payload) {
         if (!j.is_object()) {
             return;
         }
-        if (j.value("type", std::string{}) == "force_stop" &&
+        const std::string msg_type = j.value("type", std::string{});
+        if (msg_type == "force_stop" &&
             j.contains("force_stop") && j["force_stop"].is_boolean()) {
             const bool engaged = j["force_stop"].get<bool>();
             force_stop_.store(engaged);
@@ -313,6 +318,28 @@ void WebSocketStreamer::handle_incoming_payload(const std::string& payload) {
             }
             if (cb) {
                 cb(engaged);
+            }
+        } else if (msg_type == "lane_change" &&
+                   j.contains("direction") && j["direction"].is_string()) {
+            const std::string dir_str = j["direction"].get<std::string>();
+            adas::core::LaneChangeDirection dir =
+                adas::core::LaneChangeDirection::NONE;
+            if (dir_str == "left") {
+                dir = adas::core::LaneChangeDirection::LEFT;
+            } else if (dir_str == "right") {
+                dir = adas::core::LaneChangeDirection::RIGHT;
+            }
+            if (dir != adas::core::LaneChangeDirection::NONE) {
+                std::cout << "[WebSocketStreamer] Lane Change request: "
+                          << dir_str << std::endl;
+                std::function<void(adas::core::LaneChangeDirection)> cb;
+                {
+                    std::lock_guard<std::mutex> lock(callback_mutex_);
+                    cb = lane_change_callback_;
+                }
+                if (cb) {
+                    cb(dir);
+                }
             }
         }
     } catch (const std::exception& e) {
@@ -335,6 +362,12 @@ void WebSocketStreamer::set_force_stop_callback(
     std::function<void(bool)> callback) {
     std::lock_guard<std::mutex> lock(callback_mutex_);
     force_stop_callback_ = std::move(callback);
+}
+
+void WebSocketStreamer::set_lane_change_callback(
+    std::function<void(adas::core::LaneChangeDirection)> callback) {
+    std::lock_guard<std::mutex> lock(callback_mutex_);
+    lane_change_callback_ = std::move(callback);
 }
 
 size_t WebSocketStreamer::get_active_client_count() const {

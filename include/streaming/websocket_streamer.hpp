@@ -76,10 +76,12 @@ public:
   void on_message(ConnectionHdl hdl, MessagePtr msg);
   void handle_incoming_payload(const std::string &payload);
 
-  // Remote Force Stop (E-Stop) state & callback
+  // Remote Force Stop (E-Stop) & Lane Change state / callbacks
   bool is_force_stop() const;
   void set_force_stop(bool active);
   void set_force_stop_callback(std::function<void(bool)> callback);
+  void set_lane_change_callback(
+      std::function<void(adas::core::LaneChangeDirection)> callback);
 
   // Diagnostics & Getters
   size_t get_active_client_count() const;
@@ -109,6 +111,7 @@ private:
   std::atomic<bool> is_running_{false};
   std::atomic<bool> force_stop_{false};
   std::function<void(bool)> force_stop_callback_;
+  std::function<void(adas::core::LaneChangeDirection)> lane_change_callback_;
   mutable std::mutex callback_mutex_;
 };
 

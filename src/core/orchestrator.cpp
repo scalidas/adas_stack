@@ -75,6 +75,7 @@ bool adas::core::Orchestrator::is_force_stop_active() const {
 void adas::core::Orchestrator::on_force_stop(bool engaged) {
     remote_force_stop_.store(engaged);
     if (engaged) {
+        pending_lane_change_.store(adas::core::LaneChangeDirection::NONE);
         std::cout << "[Orchestrator] Remote Force Stop ENGAGED - commanding MCU stop immediately." << std::endl;
         stop_vehicle();
     } else {
@@ -91,6 +92,76 @@ void adas::core::Orchestrator::enforce_force_stop(
     control_cmd = make_stop_command();
     world_model.trajectory.is_emergency_stop = true;
     world_model.control_command = control_cmd;
+}
+
+void adas::core::Orchestrator::on_lane_change_request(
+    adas::core::LaneChangeDirection dir) {
+    if (dir == adas::core::LaneChangeDirection::NONE) {
+        return;
+    }
+    pending_lane_change_.store(dir);
+}
+
+bool adas::core::Orchestrator::process_pending_lane_change(
+    const adas::core::WorldModel& world_model) {
+    const auto dir =
+        pending_lane_change_.exchange(adas::core::LaneChangeDirection::NONE);
+    if (dir == adas::core::LaneChangeDirection::NONE) {
+        return false;
+    }
+    const char* dir_str =
+        (dir == adas::core::LaneChangeDirection::LEFT) ? "left" : "right";
+
+    if (is_force_stop_active() || state == STOPPED) {
+        std::cout << "[Orchestrator] Ignoring lane change (" << dir_str
+                  << "): vehicle is stopped." << std::endl;
+        return false;
+    }
+    if (world_model.current_lane.lane_id <= 0) {
+        std::cout << "[Orchestrator] Ignoring lane change (" << dir_str
+                  << "): no valid lane detected." << std::endl;
+        return false;
+    }
+    const bool can_switch =
+        (dir == adas::core::LaneChangeDirection::LEFT)
+            ? world_model.current_lane.can_change_left
+            : world_model.current_lane.can_change_right;
+    if (!can_switch) {
+        std::cout << "[Orchestrator] Ignoring lane change (" << dir_str
+                  << "): boundary is solid / not dashed." << std::endl;
+        return false;
+    }
+    if (!planner.request_lane_change(dir, world_model.current_lane.lane_width)) {
+        std::cout << "[Orchestrator] Ignoring lane change (" << dir_str
+                  << "): maneuver already in progress or vehicle paused at stop sign."
+                  << std::endl;
+        return false;
+    }
+
+    std::cout << "[Orchestrator] Initiating lane change (" << dir_str
+              << "), width=" << world_model.current_lane.lane_width << "m"
+              << std::endl;
+    return true;
+}
+
+adas::core::Trajectory adas::core::Orchestrator::plan_with_lane_change(
+    const adas::core::WorldModel& world_model) {
+    if (is_force_stop_active()) {
+        pending_lane_change_.store(adas::core::LaneChangeDirection::NONE);
+        planner.cancel_lane_change();
+    } else {
+        process_pending_lane_change(world_model);
+    }
+
+    const bool was_changing = planner.is_lane_changing();
+    adas::core::Trajectory traj = planner.plan_trajectory(world_model);
+    if (was_changing && !planner.is_lane_changing()) {
+        perception_engine.reset_lane_tracker();
+        std::cout
+            << "[Orchestrator] Lane change completed - reset lane tracker to re-stabilize lane detection."
+            << std::endl;
+    }
+    return traj;
 }
 
 bool adas::core::Orchestrator::apply_manual_key(int key, double& velocity,
@@ -227,8 +298,8 @@ int adas::core::Orchestrator::run(bool manual_mode) {
         adas::core::WorldModel world_model =
             perception_engine.process_frame(frame);
 
-        // Plan trajectory through Planner
-        world_model.trajectory = planner.plan_trajectory(world_model);
+        // Plan trajectory through Planner (including lane-change state machine)
+        world_model.trajectory = plan_with_lane_change(world_model);
 
         // Compute vehicle control command (either keyboard manual or Stanley controller)
         adas::core::VehicleControlCommand control_cmd;
@@ -409,9 +480,15 @@ int adas::core::Orchestrator::run(bool manual_mode) {
                       cv::Point(display_frame.cols, 28), cv::Scalar(25, 25, 25),
                       cv::FILLED);
         std::string hud_lane =
-            has_valid_lane ? cv::format("Lane: Tracked (W=%.2fm)",
-                                        world_model.current_lane.lane_width)
-                           : "Lane: None";
+            has_valid_lane
+                ? cv::format("Lane: Tracked (W=%.2fm L:%s R:%s)",
+                             world_model.current_lane.lane_width,
+                             world_model.current_lane.can_change_left ? "DASH"
+                                                                      : "SOLID",
+                             world_model.current_lane.can_change_right
+                                 ? "DASH"
+                                 : "SOLID")
+                : "Lane: None";
         std::string ws_hud = "";
         if (is_webserver_running()) {
             ws_hud =
@@ -462,6 +539,19 @@ int adas::core::Orchestrator::run(bool manual_mode) {
                         "REMOTE FORCE STOP (E-STOP) ENGAGED - MCU COMMANDED TO 0",
                         cv::Point(10, 48), cv::FONT_HERSHEY_SIMPLEX, 0.55,
                         cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
+        } else if (planner.is_lane_changing()) {
+            const bool is_left_lc =
+                planner.get_lane_change_state() ==
+                adas::planning::LaneChangeState::CHANGING_LEFT;
+            cv::rectangle(display_frame, cv::Point(0, 28),
+                          cv::Point(display_frame.cols, 58),
+                          cv::Scalar(180, 100, 0), cv::FILLED);
+            cv::putText(
+                display_frame,
+                is_left_lc ? "LANE CHANGE IN PROGRESS -> LEFT"
+                           : "LANE CHANGE IN PROGRESS -> RIGHT",
+                cv::Point(10, 48), cv::FONT_HERSHEY_SIMPLEX, 0.55,
+                cv::Scalar(255, 255, 255), 2, cv::LINE_AA);
         }
 
         cv::imshow(window_name, display_frame);

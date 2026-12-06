@@ -10,12 +10,38 @@ Planner::Planner(const adas::config::PerceptionConfig& config)
       path_step_size(config.path_step_size),
       cruise_velocity(config.cruise_velocity),
       lookahead_distance(config.lookahead_distance),
+      default_lane_width_m(config.default_lane_width_m > 0.0
+                               ? config.default_lane_width_m
+                               : 0.27),
       enable_stop_signs(config.enable_stop_signs),
       stop_sign_distance(config.stop_sign_distance),
       stop_sign_buffer(config.stop_sign_buffer),
       stop_sign_hold_time_s(config.stop_sign_hold_time_s),
       stop_sign_min_velocity(config.stop_sign_min_velocity),
-      stop_sign_cooldown_s(config.stop_sign_cooldown_s) {}
+      stop_sign_cooldown_s(config.stop_sign_cooldown_s),
+      lane_change_duration_s(config.lane_change_duration_s > 0.0
+                                 ? config.lane_change_duration_s
+                                 : 2.0),
+      lane_change_distance_m(config.lane_change_distance_m > 0.0
+                                 ? config.lane_change_distance_m
+                                 : 0.8),
+      lane_change_target_width_m_(default_lane_width_m) {}
+
+bool Planner::request_lane_change(adas::core::LaneChangeDirection direction,
+                                  double lane_width_m) {
+    if (direction == adas::core::LaneChangeDirection::NONE ||
+        lane_change_state_ != LaneChangeState::IDLE ||
+        stop_state_ == StopSignState::STOPPED) {
+        return false;
+    }
+    lane_change_target_width_m_ =
+        (lane_width_m > 0.05) ? lane_width_m : default_lane_width_m;
+    lane_change_start_time_ = std::chrono::steady_clock::now();
+    lane_change_state_ = (direction == adas::core::LaneChangeDirection::LEFT)
+                             ? LaneChangeState::CHANGING_LEFT
+                             : LaneChangeState::CHANGING_RIGHT;
+    return true;
+}
 
 adas::core::Trajectory Planner::plan_trajectory(
     const adas::core::WorldModel& world_model) {
@@ -144,12 +170,55 @@ adas::core::Trajectory Planner::plan_trajectory(
                   METERS_PER_BEV_PIXEL
             : 0.0;
 
+    double lane_change_progress = 0.0;
+    bool active_lane_change = (lane_change_state_ != LaneChangeState::IDLE);
+    if (active_lane_change) {
+        const double elapsed_s =
+            std::chrono::duration<double>(std::chrono::steady_clock::now() -
+                                          lane_change_start_time_)
+                .count();
+        lane_change_progress =
+            (lane_change_duration_s > 1e-6)
+                ? (elapsed_s / lane_change_duration_s)
+                : 1.0;
+        if (lane_change_progress >= 1.0) {
+            lane_change_state_ = LaneChangeState::IDLE;
+            active_lane_change = false;
+        }
+    }
+
+    constexpr double kPi = 3.14159265358979323846;
+    const double switch_dist = std::max(0.2, lane_change_distance_m);
+    const double delta_y =
+        (lane_change_state_ == LaneChangeState::CHANGING_LEFT)
+            ? -lane_change_target_width_m_
+            : lane_change_target_width_m_;
+    auto switch_world_y = [&](double X) -> double {
+        if (X <= 0.0) return 0.0;
+        if (X >= switch_dist) return delta_y;
+        return 0.5 * delta_y * (1.0 - std::cos(kPi * (X / switch_dist)));
+    };
+    const double lc_X_c = std::clamp(lane_change_progress, 0.0, 1.0) * switch_dist;
+    const double lc_Y_c = switch_world_y(lc_X_c);
+    const double lc_dYdX_c =
+        0.5 * delta_y * (kPi / switch_dist) *
+        std::sin(kPi * std::clamp(lane_change_progress, 0.0, 1.0));
+    const double lc_theta_c = std::atan2(lc_dYdX_c, 1.0);
+    const double lc_cos_t = std::cos(lc_theta_c);
+    const double lc_sin_t = std::sin(lc_theta_c);
+
     // Populate the poses in the trajectory
     for (int i = 0; i < num_poses; i++) {
         double x = i * path_step_size;
         double y = 0.0;
 
-        if (is_bev_pixels) {
+        if (active_lane_change) {
+            // Smooth S-curve shifting by one lane width in body frame
+            const double dx_w = i * path_step_size;
+            const double dy_w = switch_world_y(lc_X_c + dx_w) - lc_Y_c;
+            x = dx_w * lc_cos_t + dy_w * lc_sin_t;
+            y = -dx_w * lc_sin_t + dy_w * lc_cos_t;
+        } else if (is_bev_pixels) {
             if (x < x_anchor) {
                 // Connect smoothly from vehicle origin (0, 0) to the visible BEV anchor
                 // instead of extrapolating the quadratic backwards into the blind zone.

@@ -12,12 +12,19 @@ enum class StopSignState {
     PROCEEDING
 };
 
+enum class LaneChangeState {
+    IDLE,
+    CHANGING_LEFT,
+    CHANGING_RIGHT
+};
+
 class Planner {
    private:
     int num_poses;
     double path_step_size;
     double cruise_velocity;
     double lookahead_distance{0.0};
+    double default_lane_width_m{0.27};
 
     bool enable_stop_signs{false};
     double stop_sign_distance{2.0};
@@ -34,12 +41,26 @@ class Planner {
     double last_stop_sign_dist_{0.0};
     int missed_stop_sign_frames_{0};
 
+    double lane_change_duration_s{2.0};
+    double lane_change_distance_m{0.8};
+    LaneChangeState lane_change_state_{LaneChangeState::IDLE};
+    std::chrono::steady_clock::time_point lane_change_start_time_{};
+    double lane_change_target_width_m_{0.27};
+
    public:
     explicit Planner(const adas::config::PerceptionConfig& config = {});
 
     // Plan a feasible trajectory given the current world model
     adas::core::Trajectory plan_trajectory(
         const adas::core::WorldModel& world_model);
+
+    bool request_lane_change(adas::core::LaneChangeDirection direction,
+                             double lane_width_m = 0.0);
+    bool is_lane_changing() const {
+        return lane_change_state_ != LaneChangeState::IDLE;
+    }
+    LaneChangeState get_lane_change_state() const { return lane_change_state_; }
+    void cancel_lane_change() { lane_change_state_ = LaneChangeState::IDLE; }
 
     StopSignState get_stop_sign_state() const { return stop_state_; }
     void reset_stop_sign_state() {
