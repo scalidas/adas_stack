@@ -41,8 +41,10 @@ class Planner {
     double last_stop_sign_dist_{0.0};
     int missed_stop_sign_frames_{0};
 
-    double lane_change_duration_s{2.0};
+    double lane_change_duration_s{2.6};
     double lane_change_distance_m{0.8};
+    double lane_change_dive_fraction{0.72};
+    double lane_change_counter_steer_gain{0.65};
     LaneChangeState lane_change_state_{LaneChangeState::IDLE};
     std::chrono::steady_clock::time_point lane_change_start_time_{};
     double lane_change_target_width_m_{0.27};

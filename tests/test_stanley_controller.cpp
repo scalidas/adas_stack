@@ -1222,7 +1222,7 @@ int main() {
         cfg.path_step_size = 0.1;
         cfg.cruise_velocity = 20.0;
         cfg.stanley_k = 2.0;
-        cfg.lane_change_duration_s = 0.24;
+        cfg.lane_change_duration_s = 0.60;
         cfg.lane_change_distance_m = 0.80;
 
         adas::planning::Planner planner(cfg);
@@ -1246,15 +1246,22 @@ int main() {
         auto cmd1 = controller.compute_control_command(t1, wm.ego_state);
         assert(cmd1.target_steering_angle > 0.45);
 
-        // Phase 2 (~75% elapsed): counter-steers LEFT (-delta) to straighten into target lane
-        std::this_thread::sleep_for(std::chrono::milliseconds(180));
+        // Sustained dive (~50% elapsed still diving right)
+        std::this_thread::sleep_for(std::chrono::milliseconds(300));
+        auto t_mid = planner.plan_trajectory(wm);
+        assert(planner.is_lane_changing());
+        auto cmd_mid = controller.compute_control_command(t_mid, wm.ego_state);
+        assert(cmd_mid.target_steering_angle > 0.20);
+
+        // Phase 2 (~85% elapsed): counter-steers LEFT (-delta) to straighten late into target lane
+        std::this_thread::sleep_for(std::chrono::milliseconds(210));
         auto t2 = planner.plan_trajectory(wm);
         assert(planner.is_lane_changing());
         auto cmd2 = controller.compute_control_command(t2, wm.ego_state);
         assert(cmd2.target_steering_angle < -0.25);
 
-        // Completion (> 0.24s)
-        std::this_thread::sleep_for(std::chrono::milliseconds(120));
+        // Completion (> 0.60s)
+        std::this_thread::sleep_for(std::chrono::milliseconds(140));
         auto t3 = planner.plan_trajectory(wm);
         assert(!planner.is_lane_changing());
         assert(planner.get_lane_change_state() == adas::planning::LaneChangeState::IDLE);

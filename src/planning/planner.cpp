@@ -21,10 +21,14 @@ Planner::Planner(const adas::config::PerceptionConfig& config)
       stop_sign_cooldown_s(config.stop_sign_cooldown_s),
       lane_change_duration_s(config.lane_change_duration_s > 0.0
                                  ? config.lane_change_duration_s
-                                 : 2.0),
+                                 : 2.6),
       lane_change_distance_m(config.lane_change_distance_m > 0.0
                                  ? config.lane_change_distance_m
                                  : 0.8),
+      lane_change_dive_fraction(
+          std::clamp(config.lane_change_dive_fraction, 0.3, 0.9)),
+      lane_change_counter_steer_gain(
+          std::clamp(config.lane_change_counter_steer_gain, 0.0, 1.5)),
       lane_change_target_width_m_(default_lane_width_m) {}
 
 bool Planner::request_lane_change(adas::core::LaneChangeDirection direction,
@@ -192,18 +196,23 @@ adas::core::Trajectory Planner::plan_trajectory(
     const double lc_sign =
         (lane_change_state_ == LaneChangeState::CHANGING_LEFT) ? -1.0 : 1.0;
     const double lc_progress = std::clamp(lane_change_progress, 0.0, 1.0);
-    // Aggressive dive amplitude derived from lane width vs switch distance so
-    // Stanley segment 0->1 saturates into the turn immediately rather than
-    // being canceled out by assumed instantaneous body yaw.
+    // Hold strong dive deeper into the adjacent lane before tapering down and
+    // counter-steering straight near the end of the maneuver.
     const double lc_yaw_amp = std::min(
-        0.90, std::atan(2.5 * lane_change_target_width_m_ / switch_dist));
-    constexpr double kDiveSplit = 0.60;
+        0.95, std::atan(2.8 * lane_change_target_width_m_ / switch_dist));
+    const double dive_split = lane_change_dive_fraction;
+    const double hold_end = 0.60 * dive_split;
     double lc_factor = 0.0;
-    if (lc_progress < kDiveSplit) {
-        lc_factor = std::cos(0.5 * kPi * (lc_progress / kDiveSplit));
+    if (lc_progress < hold_end) {
+        lc_factor = 1.0;
+    } else if (lc_progress < dive_split) {
+        const double ramp_t = (lc_progress - hold_end) /
+                              std::max(1e-6, dive_split - hold_end);
+        lc_factor = std::cos(0.5 * kPi * ramp_t);
     } else {
-        lc_factor = -0.75 * std::sin(kPi * ((lc_progress - kDiveSplit) /
-                                            (1.0 - kDiveSplit)));
+        const double align_t = (lc_progress - dive_split) /
+                               std::max(1e-6, 1.0 - dive_split);
+        lc_factor = -lane_change_counter_steer_gain * std::sin(kPi * align_t);
     }
     const double lc_cmd_yaw = lc_sign * lc_yaw_amp * lc_factor;
     double lc_cur_x = 0.0;

@@ -55,8 +55,10 @@ struct PerceptionConfig {
   double lookahead_distance{0.0};
 
   // Lane change & dashed boundary detection fields
-  double lane_change_duration_s{2.0};
+  double lane_change_duration_s{2.6};
   double lane_change_distance_m{0.8};
+  double lane_change_dive_fraction{0.72};
+  double lane_change_counter_steer_gain{0.65};
   int dashed_min_gap_px{12};
   double dashed_max_duty_cycle{0.85};
 
@@ -118,6 +120,8 @@ inline void to_json(nlohmann::json &j, const PerceptionConfig &c) {
                      {"lookahead_distance", c.lookahead_distance},
                      {"lane_change_duration_s", c.lane_change_duration_s},
                      {"lane_change_distance_m", c.lane_change_distance_m},
+                     {"lane_change_dive_fraction", c.lane_change_dive_fraction},
+                     {"lane_change_counter_steer_gain", c.lane_change_counter_steer_gain},
                      {"dashed_min_gap_px", c.dashed_min_gap_px},
                      {"dashed_max_duty_cycle", c.dashed_max_duty_cycle},
                      {"stanley_k", c.stanley_k},
@@ -193,6 +197,12 @@ inline void from_json(const nlohmann::json &j, PerceptionConfig &c) {
   }
   if (j.contains("lane_change_distance_m") && j["lane_change_distance_m"].is_number()) {
     c.lane_change_distance_m = j["lane_change_distance_m"].get<double>();
+  }
+  if (j.contains("lane_change_dive_fraction") && j["lane_change_dive_fraction"].is_number()) {
+    c.lane_change_dive_fraction = j["lane_change_dive_fraction"].get<double>();
+  }
+  if (j.contains("lane_change_counter_steer_gain") && j["lane_change_counter_steer_gain"].is_number()) {
+    c.lane_change_counter_steer_gain = j["lane_change_counter_steer_gain"].get<double>();
   }
   if (j.contains("dashed_min_gap_px") && j["dashed_min_gap_px"].is_number_integer()) {
     c.dashed_min_gap_px = j["dashed_min_gap_px"].get<int>();
