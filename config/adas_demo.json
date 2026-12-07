@@ -32,5 +32,9 @@
     "stop_sign_distance": 1.0,
     "stop_sign_buffer": 0.2,
     "stop_sign_hold_time_s": 2.0,
-    "enable_main_frequency_prints": true
+    "enable_main_frequency_prints": true,
+    "lane_change_duration_s": 2.0,
+    "lane_change_dive_fraction": 0.72,
+    "lane_change_counter_steer_gain": 0.65,
+    "lane_change_distance_m": 0.8
 }
