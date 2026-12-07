@@ -1238,20 +1238,20 @@ int main() {
         // Second request while already switching must be rejected
         assert(!planner.request_lane_change(adas::core::LaneChangeDirection::LEFT, 0.30));
 
-        // Phase 1 (start): steers RIGHT (+delta) and reaches ~+0.30m lateral offset
+        // Phase 1 (start): steers aggressively RIGHT (+delta) near max_steering_angle
         auto t1 = planner.plan_trajectory(wm);
         assert(std::abs(t1.points.front().x) < 1e-6);
         assert(std::abs(t1.points.front().y) < 1e-6);
-        assert(std::abs(t1.points.back().y - 0.30) < 1e-3);
+        assert(t1.points.back().y >= 0.25);
         auto cmd1 = controller.compute_control_command(t1, wm.ego_state);
-        assert(cmd1.target_steering_angle > 0.0);
+        assert(cmd1.target_steering_angle > 0.45);
 
-        // Phase 2 (~70% elapsed): counter-steers LEFT (-delta) to straighten into target lane
-        std::this_thread::sleep_for(std::chrono::milliseconds(170));
+        // Phase 2 (~75% elapsed): counter-steers LEFT (-delta) to straighten into target lane
+        std::this_thread::sleep_for(std::chrono::milliseconds(180));
         auto t2 = planner.plan_trajectory(wm);
         assert(planner.is_lane_changing());
         auto cmd2 = controller.compute_control_command(t2, wm.ego_state);
-        assert(cmd2.target_steering_angle < 0.0);
+        assert(cmd2.target_steering_angle < -0.25);
 
         // Completion (> 0.24s)
         std::this_thread::sleep_for(std::chrono::milliseconds(120));

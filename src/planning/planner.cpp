@@ -189,23 +189,25 @@ adas::core::Trajectory Planner::plan_trajectory(
 
     constexpr double kPi = 3.14159265358979323846;
     const double switch_dist = std::max(0.2, lane_change_distance_m);
-    const double delta_y =
-        (lane_change_state_ == LaneChangeState::CHANGING_LEFT)
-            ? -lane_change_target_width_m_
-            : lane_change_target_width_m_;
-    auto switch_world_y = [&](double X) -> double {
-        if (X <= 0.0) return 0.0;
-        if (X >= switch_dist) return delta_y;
-        return 0.5 * delta_y * (1.0 - std::cos(kPi * (X / switch_dist)));
-    };
-    const double lc_X_c = std::clamp(lane_change_progress, 0.0, 1.0) * switch_dist;
-    const double lc_Y_c = switch_world_y(lc_X_c);
-    const double lc_dYdX_c =
-        0.5 * delta_y * (kPi / switch_dist) *
-        std::sin(kPi * std::clamp(lane_change_progress, 0.0, 1.0));
-    const double lc_theta_c = std::atan2(lc_dYdX_c, 1.0);
-    const double lc_cos_t = std::cos(lc_theta_c);
-    const double lc_sin_t = std::sin(lc_theta_c);
+    const double lc_sign =
+        (lane_change_state_ == LaneChangeState::CHANGING_LEFT) ? -1.0 : 1.0;
+    const double lc_progress = std::clamp(lane_change_progress, 0.0, 1.0);
+    // Aggressive dive amplitude derived from lane width vs switch distance so
+    // Stanley segment 0->1 saturates into the turn immediately rather than
+    // being canceled out by assumed instantaneous body yaw.
+    const double lc_yaw_amp = std::min(
+        0.90, std::atan(2.5 * lane_change_target_width_m_ / switch_dist));
+    constexpr double kDiveSplit = 0.60;
+    double lc_factor = 0.0;
+    if (lc_progress < kDiveSplit) {
+        lc_factor = std::cos(0.5 * kPi * (lc_progress / kDiveSplit));
+    } else {
+        lc_factor = -0.75 * std::sin(kPi * ((lc_progress - kDiveSplit) /
+                                            (1.0 - kDiveSplit)));
+    }
+    const double lc_cmd_yaw = lc_sign * lc_yaw_amp * lc_factor;
+    double lc_cur_x = 0.0;
+    double lc_cur_y = 0.0;
 
     // Populate the poses in the trajectory
     for (int i = 0; i < num_poses; i++) {
@@ -213,11 +215,16 @@ adas::core::Trajectory Planner::plan_trajectory(
         double y = 0.0;
 
         if (active_lane_change) {
-            // Smooth S-curve shifting by one lane width in body frame
-            const double dx_w = i * path_step_size;
-            const double dy_w = switch_world_y(lc_X_c + dx_w) - lc_Y_c;
-            x = dx_w * lc_cos_t + dy_w * lc_sin_t;
-            y = -dx_w * lc_sin_t + dy_w * lc_cos_t;
+            if (i > 0) {
+                const double frac =
+                    static_cast<double>(i - 1) / std::max(1, num_poses - 1);
+                const double seg_yaw =
+                    lc_cmd_yaw * 0.5 * (1.0 + std::cos(kPi * frac));
+                lc_cur_x += path_step_size * std::cos(seg_yaw);
+                lc_cur_y += path_step_size * std::sin(seg_yaw);
+            }
+            x = lc_cur_x;
+            y = lc_cur_y;
         } else if (is_bev_pixels) {
             if (x < x_anchor) {
                 // Connect smoothly from vehicle origin (0, 0) to the visible BEV anchor
